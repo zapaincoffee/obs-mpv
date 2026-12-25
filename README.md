@@ -18,6 +18,7 @@ A powerful, high-performance media source plugin for OBS Studio powered by `libm
 *   **Subtitle Support**: Full support for internal and external subtitles with advanced styling settings.
 *   **Consistent Picture Size**: Files of any resolution and aspect ratio are fitted to the OBS canvas (or fill it, or keep their own size; see *Picture Size* in the source properties).
 *   **HDR to SDR**: HDR10 and HLG files are converted to SDR (BT.709) automatically. Highlights are rolled off instead of clipped.
+*   **Phone videos and photos**: Files recorded in portrait are turned upright automatically, including HDR and the emergency still (JPEG).
 *   **Hardware Decoding**: Used when available, with a fallback to software. It can be turned off in the source properties.
 
 ## Installation

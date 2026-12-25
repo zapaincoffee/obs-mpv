@@ -422,6 +422,9 @@ bool ObsMpvSource::init_mpv()
 	mpv_set_option_string(m_mpv, "keep-open", "yes");
 	// Keep subtitles in the picture, the bars may be masked off in a cinema
 	mpv_set_option_string(m_mpv, "sub-use-margins", "no");
+	// The software renderer cannot rotate: libmpv 0.41 even aborts when a file
+	// (a video or photo of a phone) asks for it. See insert_filters().
+	mpv_set_option_string(m_mpv, "vf", "format=rotate=0");
 	mpv_set_option_string(m_mpv, "audio-format", "float");
 	mpv_set_option_string(m_mpv, "audio-channels", m_downmix_to_stereo ? "stereo" : OBS_CHANNEL_LAYOUTS);
 
@@ -516,6 +519,14 @@ void ObsMpvSource::set_property(const char *name, double value)
 		mpv_set_property_async(m_mpv, REPLY_NONE, name, MPV_FORMAT_DOUBLE, &value);
 }
 
+// Always change both: mpv reports only the last of several quick changes, and
+// nothing at all when that is the value it has reported before.
+void ObsMpvSource::set_paused(bool paused)
+{
+	set_property("pause", paused ? "yes" : "no");
+	m_paused = paused;
+}
+
 void ObsMpvSource::update(obs_data_t *settings)
 {
 	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
@@ -568,8 +579,11 @@ void ObsMpvSource::apply_picture_size(obs_data_t *settings)
 	// At the size of the file there is nothing to letterbox, except for rounding
 	set_property("keepaspect", mode == PictureSize::File ? "no" : "yes");
 	set_property("panscan", mode == PictureSize::Fill ? 1.0 : 0.0);
-	if (m_mpv)
+	if (m_mpv) {
+		m_refit_filters = true;
+		mpv_wakeup(m_mpv);
 		refresh_video_size();
+	}
 }
 
 void ObsMpvSource::apply_sub_adjustments(obs_data_t *settings)
@@ -832,8 +846,7 @@ void ObsMpvSource::play()
 	else if (m_play_state == PlayState::Opening)
 		m_pause_wanted = false;
 	else {
-		set_property("pause", "no");
-		m_paused = false; // Do not wait for mpv to report it
+		set_paused(false);
 	}
 }
 
@@ -846,8 +859,7 @@ void ObsMpvSource::pause()
 		m_pause_wanted = true; // The options of the file would undo it, see handle_file_loaded()
 		return;
 	}
-	set_property("pause", "yes");
-	m_paused = true; // Do not wait for mpv to report it
+	set_paused(true);
 }
 
 void ObsMpvSource::stop()
@@ -1035,7 +1047,7 @@ void ObsMpvSource::play_scene_item(const PlaylistItem &item)
 		const char *cmd[] = {"stop", nullptr};
 		mpv_command_async(m_mpv, REPLY_NONE, cmd);
 	}
-	set_property("pause", "yes");
+	set_paused(true);
 	m_load_entry = -1;
 	m_play_state = PlayState::Scene;
 	m_duration = 0.0;
@@ -1239,7 +1251,7 @@ void ObsMpvSource::playlist_play(int index, double fade_in_override, bool take)
 	m_revision++;
 
 	set_property("volume", item->volume);
-	set_property("pause", "no");
+	set_paused(false);
 	run_loadfile(item->path, options,
 		     [this](mpv_node *command) { return mpv_command_node_async(m_mpv, m_load_id, command); });
 }
@@ -1468,11 +1480,14 @@ void ObsMpvSource::event_thread_func()
 			}
 			scene_timer = m_scene_deadline != 0;
 		}
-		const mpv_event *event = mpv_wait_event(m_mpv, end_deadline ? 0.01 : scene_timer ? 0.05 : -1.0);
+		const double timeout = end_deadline ? 0.01 : scene_timer || m_filter_deadline ? 0.05 : -1.0;
+		const mpv_event *event = mpv_wait_event(m_mpv, timeout);
 		if (event->event_id == MPV_EVENT_SHUTDOWN)
 			break;
 		if (event->event_id != MPV_EVENT_NONE)
 			handle_event(event);
+		if (m_filter_deadline || m_refit_filters.exchange(false))
+			refresh_filters(false);
 
 		// mpv is done with the file, but the end of its audio may still be queued
 		bool ended;
@@ -1564,8 +1579,10 @@ void ObsMpvSource::handle_event(const mpv_event *event)
 		m_load_started = true;
 		m_eof = false;
 		set_target_size(0, 0);
-		m_hdr_checked = false;
-		m_hdr_deadline = 0;
+		m_filters_checked = false;
+		m_filter_deadline = 0;
+		m_filters.clear();
+		m_hdr_failed = false;
 		{
 			std::lock_guard<std::mutex> render_lock(m_render_mutex);
 			m_render_hold = true;
@@ -1619,7 +1636,7 @@ void ObsMpvSource::handle_event(const mpv_event *event)
 		break;
 
 	case MPV_EVENT_VIDEO_RECONFIG:
-		refresh_hdr(false);
+		refresh_filters(false);
 		refresh_video_size();
 		break;
 
@@ -1639,7 +1656,7 @@ void ObsMpvSource::handle_event(const mpv_event *event)
 				m_av_start.flushes = m_audio_flushes;
 			}
 		}
-		refresh_hdr(true);
+		refresh_filters(true);
 		refresh_video_size();
 		// The first picture is ready, so the transition does not show the old one
 		std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
@@ -1671,8 +1688,6 @@ void ObsMpvSource::handle_event(const mpv_event *event)
 					m_time_pos = std::max(position, 0.0);
 					lock.unlock();
 					measure_av(position);
-					if (m_hdr_deadline)
-						refresh_hdr(false);
 				}
 			} else if (strcmp(prop->name, "duration") == 0) {
 				if (has_double)
@@ -1742,7 +1757,7 @@ void ObsMpvSource::handle_file_loaded()
 			match_obs_fps(item->fps);
 		set_property("sub-delay", m_sub_delay + item->sub_delay); // Could have changed while opening
 		if (m_emergency || m_pause_wanted)
-			set_property("pause", "yes");
+			set_paused(true);
 	}
 	obs_source_media_started(m_source);
 }
@@ -1778,77 +1793,126 @@ void ObsMpvSource::refresh_tracks()
 	m_revision++;
 }
 
-// The software renderer of mpv does not convert HDR, it would look grey. The
-// kind of picture is known only after the first frame has been decoded.
-void ObsMpvSource::refresh_hdr(bool started)
+// The software renderer of mpv does not convert HDR, it would look grey, and does
+// not rotate. What a picture needs is known only after the first frame has been
+// decoded, so nothing is shown until then.
+void ObsMpvSource::refresh_filters(bool started)
 {
 	{
 		std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
 		if (!m_load_started)
 			return;
 	}
-	auto gamma_of = [this](const char *property) {
+	auto text = [this](const char *property) {
 		char *value = mpv_get_property_string(m_mpv, property);
-		const std::string gamma = value ? value : "";
+		const std::string result = value ? value : "";
 		mpv_free(value);
-		return gamma;
+		return result;
 	};
-	const std::string gamma = gamma_of("video-params/gamma");
-	if (!gamma.empty() && !m_hdr_checked) {
-		m_hdr_checked = true;
-		if ((gamma == "pq" || gamma == "hlg") && insert_hdr_filter(gamma))
-			m_hdr_deadline = os_gettime_ns() + 2 * NS_PER_SEC;
+	auto number = [this](const char *property) {
+		int64_t value = 0;
+		mpv_get_property(m_mpv, property, MPV_FORMAT_INT64, &value);
+		return value;
+	};
+
+	const std::string gamma = text("video-params/gamma");
+	auto is_hdr = [this](const std::string &name) {
+		return !m_hdr_failed && (name == "pq" || name == "hlg");
+	};
+	const bool hdr = is_hdr(gamma);
+	const int rotation = (int)number("video-params/rotate");
+	if (!gamma.empty() && (!m_filters_checked || !m_filters.empty())) {
+		m_filters_checked = true;
+		if ((hdr || rotation) && insert_filters(hdr ? gamma : "", rotation))
+			m_filter_deadline = os_gettime_ns() + 2 * NS_PER_SEC;
 	}
-	const std::string shown = gamma_of("video-out-params/gamma");
-	const bool converted = !shown.empty() && shown != "pq" && shown != "hlg";
-	// Another event follows when the filter works. A wrong picture is better than none.
-	if (converted || (started && !m_hdr_deadline) || (m_hdr_deadline && os_gettime_ns() > m_hdr_deadline)) {
-		m_hdr_deadline = 0;
+
+	// Another event follows when the filters work. A wrong picture is better than none.
+	const std::string shown = text("video-out-params/gamma");
+	bool ready = !gamma.empty() && !shown.empty() && !is_hdr(shown);
+	if (rotation == 90 || rotation == 270) {
+		const int64_t width = number("video-params/w"), height = number("video-params/h");
+		const int64_t shown_width = number("video-out-params/w"), shown_height = number("video-out-params/h");
+		if (width != height && (width > height) == (shown_width > shown_height))
+			ready = false;
+	}
+	// Upside down there is no difference to see in the parameters, so give it some time
+	if (rotation == 180 && m_filter_deadline && os_gettime_ns() + 1800 * NS_PER_MS < m_filter_deadline)
+		ready = false;
+	if (ready || (started && !m_filter_deadline) || (m_filter_deadline && os_gettime_ns() > m_filter_deadline)) {
+		m_filter_deadline = 0;
 		show_picture();
 	}
 }
 
-bool ObsMpvSource::insert_hdr_filter(const std::string &gamma)
+// Returns true if the filters have changed
+bool ObsMpvSource::insert_filters(const std::string &gamma, int rotation)
 {
 	auto number = [this](const char *property) {
 		double value = 0.0;
 		mpv_get_property(m_mpv, property, MPV_FORMAT_DOUBLE, &value);
 		return value;
 	};
-	double brightest = number("video-params/max-cll");
-	if (brightest <= 0.0)
-		brightest = number("video-params/max-luma");
-	if (brightest >= 10000.0) // The limit of PQ, mpv reports it for files that do not say
-		brightest = 0.0;
-	const int peak = hdr_lut::table_peak(brightest);
-	const std::string table = hdr_lut::table_path(gamma == "hlg", peak);
-	if (table.empty()) {
-		obs_log(LOG_WARNING, "Could not write the HDR conversion table, HDR will look grey");
-		return false;
-	}
-
-	// Fewer pixels to convert: nothing larger than the OBS canvas is needed
-	std::string width, height;
-	struct obs_video_info ovi;
-	if (m_picture_size != PictureSize::File && obs_get_video_info(&ovi)) {
-		const double wide = ovi.base_width / std::max(number("dwidth"), 1.0);
-		const double high = ovi.base_height / std::max(number("dheight"), 1.0);
-		const double scale = m_picture_size == PictureSize::Fill ? std::max(wide, high) : std::min(wide, high);
-		if (scale < 1.0) {
-			width = std::to_string(std::max(std::lround(number("video-params/w") * scale / 2.0), 1L) * 2);
-			height = std::to_string(std::max(std::lround(number("video-params/h") * scale / 2.0), 1L) * 2);
-		}
-	}
-
 	struct Filter {
 		const char *name;
 		NamedArgs params;
 	};
-	std::vector<Filter> filters;
-	if (!width.empty())
-		filters.push_back({"lavfi-scale", {{"w", width}, {"h", height}, {"flags", "bicubic"}}});
-	filters.push_back({"lut3d", {{"file", table}}});
-	filters.push_back({"format", {{"gamma", "bt.1886"}, {"primaries", "bt.709"}}});
+	std::vector<Filter> filters = {{"format", {{"rotate", "0"}}}};
+
+	if (!gamma.empty()) {
+		// Fewer pixels to convert: nothing larger than the OBS canvas is needed
+		struct obs_video_info ovi;
+		if (m_picture_size != PictureSize::File && obs_get_video_info(&ovi)) {
+			double display_width = number("video-params/dw"), display_height = number("video-params/dh");
+			if (rotation == 90 || rotation == 270)
+				std::swap(display_width, display_height);
+			const double wide = ovi.base_width / std::max(display_width, 1.0);
+			const double high = ovi.base_height / std::max(display_height, 1.0);
+			const double scale = m_picture_size == PictureSize::Fill ? std::max(wide, high)
+										 : std::min(wide, high);
+			auto scaled = [&](const char *property) {
+				return std::to_string(std::max(std::lround(number(property) * scale / 2.0), 1L) * 2);
+			};
+			if (scale < 1.0)
+				filters.push_back({"lavfi-scale",
+						   {{"w", scaled("video-params/w")},
+						    {"h", scaled("video-params/h")},
+						    {"flags", "bicubic"}}});
+		}
+	}
+
+	if (rotation == 90 || rotation == 270) {
+		filters.push_back({"lavfi-transpose", {{"dir", rotation == 90 ? "clock" : "cclock"}}});
+	} else if (rotation == 180) {
+		filters.push_back({"lavfi-hflip", {}});
+		filters.push_back({"lavfi-vflip", {}});
+	}
+
+	if (!gamma.empty()) {
+		double brightest = number("video-params/max-cll");
+		if (brightest <= 0.0)
+			brightest = number("video-params/max-luma");
+		if (brightest >= 10000.0) // The limit of PQ, mpv reports it for files that do not say
+			brightest = 0.0;
+		const std::string table = hdr_lut::table_path(gamma == "hlg", hdr_lut::table_peak(brightest));
+		if (table.empty()) {
+			obs_log(LOG_WARNING, "Could not write the HDR conversion table, HDR will look grey");
+			m_hdr_failed = true;
+		} else {
+			filters.push_back({"lut3d", {{"file", table}}});
+			filters.push_back({"format", {{"gamma", "bt.1886"}, {"primaries", "bt.709"}}});
+		}
+	}
+
+	std::string description;
+	for (const Filter &filter : filters) {
+		description += std::string(description.empty() ? "" : ", ") + filter.name;
+		for (const auto &param : filter.params)
+			description += std::string(" ") + param.first + "=" + param.second;
+	}
+	if (description == m_filters)
+		return false;
+	m_filters = description;
 
 	// As nodes, because no character of the path is special there
 	const size_t count = filters.size();
@@ -1886,10 +1950,11 @@ bool ObsMpvSource::insert_hdr_filter(const std::string &gamma)
 	// Undone by mpv when the file ends
 	const int error = mpv_set_property(m_mpv, "file-local-options/vf", MPV_FORMAT_NODE, &chain);
 	if (error < 0) {
-		obs_log(LOG_WARNING, "Could not convert HDR: %s", mpv_error_string(error));
+		obs_log(LOG_WARNING, "Could not convert the picture (%s): %s", description.c_str(),
+			mpv_error_string(error));
 		return false;
 	}
-	obs_log(LOG_INFO, "Converting HDR (%s, %d cd/m2) to SDR", gamma.c_str(), peak);
+	obs_log(LOG_INFO, "Converting the picture: %s", description.c_str());
 	return true;
 }
 
@@ -2112,7 +2177,7 @@ void ObsMpvSource::set_emergency(bool on)
 		m_emergency_resume = is_playing() && !m_emergency_from_scene;
 		m_emergency = true;
 		if (!is_idle())
-			set_property("pause", "yes");
+			set_paused(true);
 
 		struct obs_source_frame frame = {};
 		frame.data[0] = m_emergency_pixels.data();
@@ -2138,7 +2203,7 @@ void ObsMpvSource::set_emergency(bool on)
 		else
 			uncover_output();
 		if (m_emergency_resume)
-			set_property("pause", "no");
+			set_paused(false);
 	}
 	obs_log(LOG_INFO, "Emergency still %s", on ? "on" : "off");
 	m_revision++;
@@ -2158,6 +2223,69 @@ void ObsMpvSource::uncover_output()
 		m_render_force = true;
 	}
 	m_render_cond.notify_one();
+}
+
+// Phones save photos lying on the side and note in the EXIF data how to turn them.
+// Returns the clockwise rotation in degrees.
+static int photo_rotation(const std::string &path)
+{
+	std::vector<uint8_t> data(256 * 1024);
+	FILE *file = os_fopen(path.c_str(), "rb");
+	if (!file)
+		return 0;
+	data.resize(fread(data.data(), 1, data.size(), file));
+	fclose(file);
+
+	const size_t size = data.size();
+	if (size < 4 || data[0] != 0xFF || data[1] != 0xD8)
+		return 0; // Not a JPEG
+
+	for (size_t pos = 2; pos + 4 <= size && data[pos] == 0xFF && data[pos + 1] != 0xDA;) {
+		const size_t length = (size_t)data[pos + 2] << 8 | data[pos + 3];
+		const size_t tiff = pos + 10, end = std::min(pos + 2 + length, size);
+		if (data[pos + 1] != 0xE1 || tiff + 8 > end || memcmp(&data[pos + 4], "Exif\0", 6) != 0) {
+			pos += 2 + length;
+			continue;
+		}
+		const bool little = data[tiff] == 'I';
+		auto read = [&](size_t at, size_t bytes) {
+			size_t value = 0;
+			for (size_t i = 0; i < bytes; i++)
+				value |= (size_t)data[at + i] << 8 * (little ? i : bytes - 1 - i);
+			return value;
+		};
+		const size_t directory = tiff + read(tiff + 4, 4);
+		if (directory + 2 > end)
+			return 0;
+		const size_t count = read(directory, 2);
+		for (size_t i = 0; i < count && directory + 2 + (i + 1) * 12 <= end; i++) {
+			const size_t entry = directory + 2 + i * 12;
+			if (read(entry, 2) == 0x0112) {
+				const size_t orientation = read(entry + 8, 2);
+				return orientation == 3 ? 180 : orientation == 6 ? 90 : orientation == 8 ? 270 : 0;
+			}
+		}
+		return 0;
+	}
+	return 0;
+}
+
+// Turns a picture with 4 bytes per pixel clockwise
+static std::vector<uint8_t> rotate_pixels(const uint8_t *in, uint32_t &width, uint32_t &height, int rotation)
+{
+	std::vector<uint8_t> out((size_t)width * height * 4);
+	const bool swap = rotation != 180;
+	const size_t out_width = swap ? height : width;
+	for (size_t y = 0; y < height; y++) {
+		for (size_t x = 0; x < width; x++) {
+			const size_t to_x = rotation == 90 ? height - 1 - y : rotation == 270 ? y : width - 1 - x;
+			const size_t to_y = rotation == 90 ? x : rotation == 270 ? width - 1 - x : height - 1 - y;
+			memcpy(&out[(to_y * out_width + to_x) * 4], in + (y * width + x) * 4, 4);
+		}
+	}
+	if (swap)
+		std::swap(width, height);
+	return out;
 }
 
 // Scales the picture into a black frame of the size of the canvas
@@ -2188,6 +2316,13 @@ void ObsMpvSource::prepare_emergency_picture()
 		obs_log(LOG_WARNING, "Could not read the emergency still, using black");
 		bfree(source);
 		return;
+	}
+
+	const uint8_t *pixels = source;
+	std::vector<uint8_t> rotated;
+	if (const int rotation = photo_rotation(m_emergency_path)) {
+		rotated = rotate_pixels(source, source_width, source_height, rotation);
+		pixels = rotated.data();
 	}
 
 	const double scale = std::min((double)width / source_width, (double)height / source_height);
@@ -2226,7 +2361,7 @@ void ObsMpvSource::prepare_emergency_picture()
 	for (uint32_t y = 0; y < fit_height; y++) {
 		std::fill(line.begin(), line.end(), 0.0f);
 		for (size_t k = 0; k < rows[y].weights.size(); k++) {
-			const uint8_t *in = source + ((size_t)rows[y].first + k) * source_width * 4;
+			const uint8_t *in = pixels + ((size_t)rows[y].first + k) * source_width * 4;
 			const float weight = rows[y].weights[k];
 			for (size_t x = 0; x < source_width; x++) {
 				// Transparent parts become black

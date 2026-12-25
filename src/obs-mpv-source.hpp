@@ -255,8 +255,8 @@ private:
 	void handle_file_loaded();
 	void refresh_tracks();
 	void refresh_video_size();
-	void refresh_hdr(bool started);
-	bool insert_hdr_filter(const std::string &gamma);
+	void refresh_filters(bool started);
+	bool insert_filters(const std::string &gamma, int rotation);
 	void show_picture();
 	void apply_picture_size(obs_data_t *settings);
 	void apply_quality(obs_data_t *settings);
@@ -270,10 +270,13 @@ private:
 	bool m_render_stop = false;
 	uint32_t m_target_width = 0; // 0 = size of the current file not known yet
 	uint32_t m_target_height = 0;
-	bool m_render_force = false; // Render the current frame again
-	bool m_render_hold = false;  // Do not show the picture before HDR has been dealt with
-	bool m_hdr_checked = false;  // Event thread only, like the next one
-	uint64_t m_hdr_deadline = 0; // Until when to wait for the converted picture, 0 = not waiting
+	bool m_render_force = false;              // Render the current frame again
+	bool m_render_hold = false;               // Do not show the picture before its filters are known
+	bool m_filters_checked = false;           // Event thread only, like the next three
+	uint64_t m_filter_deadline = 0;           // Until when to wait for the filtered picture, 0 = not waiting
+	std::string m_filters;                    // What the current file needs
+	bool m_hdr_failed = false;                // Show the current file without conversion
+	std::atomic<bool> m_refit_filters{false}; // The wanted size has changed
 	std::mutex m_output_mutex;
 	uint64_t m_output_generation = 0;
 	bool m_output_covered = false; // The emergency still is shown
@@ -345,6 +348,7 @@ private:
 	bool init_mpv();
 	void set_property(const char *name, const char *value);
 	void set_property(const char *name, double value);
+	void set_paused(bool paused);
 	void apply_external_sub(const std::string &path);
 	void apply_sub_track(const PlaylistItem &item);
 	void apply_sub_adjustments(obs_data_t *settings);
