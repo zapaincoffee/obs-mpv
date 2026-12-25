@@ -227,7 +227,11 @@ function(_check_dependencies)
     # Patch obs-studio to enable OBJC/OBJCXX for libobs-metal target
     file(READ "${dependencies_dir}/${_obs_destination}/CMakeLists.txt" _obs_cmakelists)
     if(NOT _obs_cmakelists MATCHES "enable_language\\(OBJC OBJCXX Swift\\)")
-      file(APPEND "${dependencies_dir}/${_obs_destination}/CMakeLists.txt" "\nif(APPLE)\n  enable_language(OBJC OBJCXX Swift)\nendif()\n")
+      file(
+        APPEND
+        "${dependencies_dir}/${_obs_destination}/CMakeLists.txt"
+        "\nif(APPLE)\n  enable_language(OBJC OBJCXX Swift)\nendif()\n"
+      )
       message(STATUS "Patched obs-studio CMakeLists.txt to enable OBJC/OBJCXX/Swift")
     endif()
   endif()

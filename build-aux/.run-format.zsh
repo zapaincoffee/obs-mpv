@@ -185,7 +185,7 @@ invoke_formatter() {
 
   local file
   local -i num_failures=0
-  if (( 0 )) { # Temporarily force format_files
+  if (( check_only )) {
     if (( ${+functions[check_files]} )) {
       check_files ${source_files}
     } else {
