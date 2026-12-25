@@ -1581,6 +1581,7 @@ void ObsMpvSource::handle_event(const mpv_event *event)
 		set_target_size(0, 0);
 		m_filters_checked = false;
 		m_filter_deadline = 0;
+		m_filter_nudge = 0;
 		m_filters.clear();
 		m_hdr_failed = false;
 		{
@@ -1823,8 +1824,10 @@ void ObsMpvSource::refresh_filters(bool started)
 	const int rotation = (int)number("video-params/rotate");
 	if (!gamma.empty() && (!m_filters_checked || !m_filters.empty())) {
 		m_filters_checked = true;
-		if ((hdr || rotation) && insert_filters(hdr ? gamma : "", rotation))
+		if ((hdr || rotation) && insert_filters(hdr ? gamma : "", rotation)) {
 			m_filter_deadline = os_gettime_ns() + 2 * NS_PER_SEC;
+			m_filter_nudge = os_gettime_ns() + 150 * NS_PER_MS;
+		}
 	}
 
 	// Another event follows when the filters work. A wrong picture is better than none.
@@ -1839,6 +1842,16 @@ void ObsMpvSource::refresh_filters(bool started)
 	// Upside down there is no difference to see in the parameters, so give it some time
 	if (rotation == 180 && m_filter_deadline && os_gettime_ns() + 1800 * NS_PER_MS < m_filter_deadline)
 		ready = false;
+	// Some versions of mpv do not send a still through filters added after it was decoded
+	if (m_filter_nudge && os_gettime_ns() > m_filter_nudge) {
+		std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+		const PlaylistItem *item = item_at(m_current_index);
+		if (!ready && m_load_started && item && item->is_image) {
+			const char *cmd[] = {"seek", "0", "absolute+exact", nullptr};
+			mpv_command_async(m_mpv, REPLY_NONE, cmd);
+		}
+		m_filter_nudge = 0;
+	}
 	if (ready || (started && !m_filter_deadline) || (m_filter_deadline && os_gettime_ns() > m_filter_deadline)) {
 		m_filter_deadline = 0;
 		show_picture();

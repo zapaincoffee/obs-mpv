@@ -272,8 +272,9 @@ private:
 	uint32_t m_target_height = 0;
 	bool m_render_force = false;              // Render the current frame again
 	bool m_render_hold = false;               // Do not show the picture before its filters are known
-	bool m_filters_checked = false;           // Event thread only, like the next three
+	bool m_filters_checked = false;           // Event thread only, like the next four
 	uint64_t m_filter_deadline = 0;           // Until when to wait for the filtered picture, 0 = not waiting
+	uint64_t m_filter_nudge = 0;              // When to ask for the picture of a still again
 	std::string m_filters;                    // What the current file needs
 	bool m_hdr_failed = false;                // Show the current file without conversion
 	std::atomic<bool> m_refit_filters{false}; // The wanted size has changed
