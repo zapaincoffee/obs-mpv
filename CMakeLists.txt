@@ -89,8 +89,11 @@ if(WIN32)
 else()
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(MPV REQUIRED mpv)
-  find_library(MPV_LIBRARY NAMES mpv HINTS ${MPV_LIBRARY_DIRS})
-  target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${MPV_INCLUDE_DIRS})
+  # Not MPV_INCLUDE_DIRS: it is empty if pkg-config cannot find a dependency of
+  # libmpv, for example libarchive of Homebrew
+  find_path(MPV_INCLUDE_DIR mpv/client.h HINTS ${MPV_INCLUDEDIR} ${MPV_INCLUDE_DIRS} REQUIRED)
+  find_library(MPV_LIBRARY NAMES mpv HINTS ${MPV_LIBDIR} ${MPV_LIBRARY_DIRS} REQUIRED)
+  target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${MPV_INCLUDE_DIR})
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ${MPV_LIBRARY})
 endif()
 
