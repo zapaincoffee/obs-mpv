@@ -53,5 +53,5 @@ runs:
         brew install --quiet obsproject/tools/gersemi
         print ::endgroup::
 
-        local -a changes=(${(s:,:)CHANGED_FILES//[[\]'"]/})
+        local -a changes=(${(s:,:)CHANGED_FILES//[\[\]\'\"]/})
         ./build-aux/run-gersemi --fail-${{ inputs.failCondition }} --check ${changes}
