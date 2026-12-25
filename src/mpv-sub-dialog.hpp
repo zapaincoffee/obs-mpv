@@ -9,40 +9,41 @@ class QPushButton;
 class QSpinBox;
 
 class MpvSubSettingsDialog : public QDialog {
-    Q_OBJECT
+	Q_OBJECT
 public:
-    explicit MpvSubSettingsDialog(QWidget *parent = nullptr);
-    void setSource(obs_source_t *source);
+	explicit MpvSubSettingsDialog(QWidget *parent = nullptr);
+	~MpvSubSettingsDialog() override;
+	void setSource(obs_source_t *source);
 
-    private slots:
-    void onDelayChanged(double val);
-    void onScaleChanged(double val);
-    void onPosChanged(double val);
-    
-    void onFontClicked();
-    void onColorClicked();
-    void onShadowColorClicked();
-    void onFontSizeChanged(int val);
-    void onShadowOffsetChanged(int val);
+private slots:
+	void onDelayChanged(double val);
+	void onScaleChanged(double val);
+	void onPosChanged(double val);
+
+	void onFontClicked();
+	void onColorClicked();
+	void onShadowColorClicked();
+	void onFontSizeChanged(int val);
+	void onShadowOffsetChanged(int val);
 
 private:
-    obs_source_t *m_source = nullptr;
-    QDoubleSpinBox *m_spinDelay;
-    QDoubleSpinBox *m_spinScale;
-    QDoubleSpinBox *m_spinPos;
-    
-    // Style UI
-    QPushButton *m_btnFont;
-    QPushButton *m_btnColor;
-    QPushButton *m_btnShadowColor;
-    QSpinBox *m_spinFontSize;
-    QSpinBox *m_spinShadowOffset;
-    
-    // State
-    QFont m_currentFont;
-    QColor m_subColor;
-    QColor m_shadowColor;
+	obs_weak_source_t *m_weakSource = nullptr;
+	QDoubleSpinBox *m_spinDelay;
+	QDoubleSpinBox *m_spinScale;
+	QDoubleSpinBox *m_spinPos;
 
-    void updateSetting(const char *key, double val);
-    void applyStyle();
+	// Style UI
+	QPushButton *m_btnFont;
+	QPushButton *m_btnColor;
+	QPushButton *m_btnShadowColor;
+	QSpinBox *m_spinFontSize;
+	QSpinBox *m_spinShadowOffset;
+
+	// State
+	QFont m_currentFont;
+	QColor m_subColor;
+	QColor m_shadowColor;
+
+	void updateSetting(const char *key, double val);
+	void applyStyle();
 };

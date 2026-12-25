@@ -19,6 +19,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-module.h>
 #include <plugin-support.h>
 #include "mpv-dock.hpp"
+#include "obs-mpv-source.hpp"
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,15 +32,13 @@ extern "C" {
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-extern struct obs_source_info mpv_source_info;
-
 bool obs_module_load(void)
 {
+	const struct obs_source_info mpv_source_info = ObsMpvSource::make_source_info();
 	obs_register_source(&mpv_source_info);
-    
-    // Register Dock using correct API
-    obs_frontend_add_dock_by_id("mpv_controls", "MPV Controls & Playlist", new MpvControlDock());
-    
+
+	obs_frontend_add_dock_by_id("mpv_controls", "MPV Controls and Playlist", new MpvControlDock());
+
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 	return true;
 }

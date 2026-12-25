@@ -1,9 +1,38 @@
 #pragma once
 
-#include <QDockWidget>
+#include <QWidget>
 #include <QTableWidgetItem>
 #include <QTimer>
 #include <obs.h>
+#include <obs-frontend-api.h>
+#include "obs-mpv-source.hpp"
+
+// Keeps the OBS source, and with it the ObsMpvSource, alive while it is used
+class MpvSourceRef {
+public:
+	MpvSourceRef() = default;
+	explicit MpvSourceRef(obs_source_t *source) : m_source(source) {} // Takes ownership of the reference
+	MpvSourceRef(MpvSourceRef &&other) noexcept : m_source(other.m_source) { other.m_source = nullptr; }
+	MpvSourceRef(const MpvSourceRef &) = delete;
+	MpvSourceRef &operator=(const MpvSourceRef &) = delete;
+	MpvSourceRef &operator=(MpvSourceRef &&) = delete;
+	~MpvSourceRef()
+	{
+		if (m_source)
+			obs_source_release(m_source);
+	}
+
+	obs_source_t *source() const { return m_source; }
+	ObsMpvSource *get() const
+	{
+		return m_source ? static_cast<ObsMpvSource *>(obs_obj_get_data(m_source)) : nullptr;
+	}
+	ObsMpvSource *operator->() const { return get(); }
+	explicit operator bool() const { return get() != nullptr; }
+
+private:
+	obs_source_t *m_source = nullptr;
+};
 
 class QComboBox;
 class QLabel;
@@ -12,118 +41,148 @@ class QSlider;
 class QSpinBox;
 class QDoubleSpinBox;
 class QCheckBox;
+class QBoxLayout;
+class QFrame;
+class QGroupBox;
+class QMenu;
+class QToolButton;
 class QLineEdit;
-class ObsMpvSource;
 class MpvSubSettingsDialog;
 class PlaylistTableWidget;
 
-class MpvControlDock : public QDockWidget {
+class MpvControlDock : public QWidget {
 	Q_OBJECT
-	friend class PlaylistTableWidget;
 
 public:
-	MpvControlDock(QWidget *parent = nullptr);
-	~MpvControlDock();
+	explicit MpvControlDock(QWidget *parent = nullptr);
+	~MpvControlDock() override;
 
-	void onSceneItemSelectionChanged();
-	ObsMpvSource* getCurrentMpvSource();
+	MpvSourceRef getCurrentMpvSource() const;
 	void updatePlaylistTable();
+	void selectRow(int row);
+	void cueRow(int row);
+	bool isLocked() const { return m_locked; }
 
-	private slots:
+private slots:
 	void onTimerTick();
 	void onSourceChanged(int index);
-	void onPlayClicked();
+
+	void onGoClicked();
+	void onPauseClicked();
+	void onLockToggled(bool locked);
+	void onChooseEmergencyStill();
 	void onStopClicked();
-	void onSeekSliderReleased();
-	void onSeekSliderMoved(int value);
-	void onLoopCountChanged(int value);
-	void onFadeInToggled(bool checked);
-	void onFadeInChanged(double value);
-	void onFadeOutToggled(bool checked);
-	void onFadeOutChanged(double value);
-	void onAudioTrackChanged(int index);
-	void onSubTrackChanged(int index);
+	void onRestartClicked();
+	void onRestartFadeClicked();
+	void onSeekRequested();
 	void onVolumeChanged(int value);
 
+	void onLoopCountChanged(int value);
+	void onItemVolumeChanged(int value);
+	void onSubDelayChanged(double value);
+	void onTypeChanged();
+	void onEndActionChanged();
+	void onStillSecondsChanged(double value);
+	void onFadeInChanged();
+	void onFadeOutChanged();
+	void onAudioTrackChanged();
+	void onSubTrackChanged();
 	void onLoadSubsClicked();
 	void onSubSettingsClicked();
 
-	// Playlist Slots
 	void onAddFiles();
 	void onRemoveFile();
 	void onMoveUp();
 	void onMoveDown();
-	void onItemClicked(QTableWidgetItem *item);
-
-	// Unused placeholders
-	void onTimeJumpReturnPressed();
-	void onSubScaleChanged(double value);
-	void onSubPosChanged(double value);
-	void onSubColorClicked();
 
 private:
-    QComboBox *m_comboSources;
-    QSlider *m_sliderSeek;
-    QSlider *m_sliderVolume;
-    
-    // Labels for Time
-    QLabel *m_lblTimeCurrent;
-    QLabel *m_lblTimeRemaining;
-    QLabel *m_lblPlaylistRemaining;
-    
-    // Buttons
-    QPushButton *m_btnPlay;
-    QPushButton *m_btnPause;
-    QPushButton *m_btnStop;
-    QPushButton *m_btnRestart;
-    
-    // Toggles
-    QCheckBox *m_checkRestartOnActivate;
-    QCheckBox *m_checkPlayOnActivate;
-    QCheckBox *m_checkDownmix; // New Downmix Toggle
-    QCheckBox *m_checkFadePlay;
-    QPushButton *m_btnRestartFade;
+	QComboBox *m_comboSources;
+	QSlider *m_sliderSeek;
+	QSlider *m_sliderVolume;
 
-    QComboBox *m_comboAudio;
-    QComboBox *m_comboSubs;
+	QBoxLayout *m_cards;
+	QFrame *m_cardNow;
+	QLabel *m_lblNowTitle;
+	QLabel *m_lblNowName;
+	QLabel *m_lblCountdown;
+	QLabel *m_lblTimeCurrent;
+	QFrame *m_cardNext;
+	QLabel *m_lblNextTitle;
+	QLabel *m_lblNextName;
+	QLabel *m_lblNextInfo;
+	QLabel *m_lblNextHow;
+	QLabel *m_lblWarning;
+	QLabel *m_lblPlaylistRemaining;
 
-    QSpinBox *m_spinLoop;
-    QCheckBox *m_checkFadeIn;
-    QDoubleSpinBox *m_spinFadeIn;
-    QCheckBox *m_checkFadeOut;
-    QDoubleSpinBox *m_spinFadeOut;
+	QPushButton *m_btnGo;
+	QPushButton *m_btnEmergency;
+	QPushButton *m_btnLock;
+	QPushButton *m_btnPause;
+	QPushButton *m_btnStop;
+	QPushButton *m_btnRestart;
+	QPushButton *m_btnRestartFade;
 
-    QCheckBox *m_checkAutoFPS;
+	QCheckBox *m_checkRestartOnActivate;
+	QCheckBox *m_checkPlayOnActivate;
+	QCheckBox *m_checkDownmix;
+	QCheckBox *m_checkFadePlay;
 
-    QPushButton *m_btnLoadSubs;
-    QPushButton *m_btnSubSettings;
+	QToolButton *m_btnSetup;
+	QWidget *m_setup;
+	QGroupBox *m_groupItem;
+	QComboBox *m_comboType;
+	QComboBox *m_comboEnd;
+	QDoubleSpinBox *m_spinStill;
+	QSpinBox *m_spinVolume;
+	QPushButton *m_btnEmergencyStill;
 
-    // Playlist UI
-    PlaylistTableWidget *m_table; // Using m_table to match implementation
-    QPushButton *m_btnAdd;
-    QPushButton *m_btnRemove;
-    QPushButton *m_btnUp;
-    QPushButton *m_btnDown;
-    QLabel *m_labelTotalDuration;
+	QComboBox *m_comboAudio;
+	QComboBox *m_comboSubs;
+	QDoubleSpinBox *m_spinSubDelay;
+	QSpinBox *m_spinLoop;
+	QCheckBox *m_checkFadeIn;
+	QDoubleSpinBox *m_spinFadeIn;
+	QCheckBox *m_checkFadeOut;
+	QDoubleSpinBox *m_spinFadeOut;
+	QCheckBox *m_checkAutoFPS;
+	QLabel *m_lblFpsBlocked;
+	QPushButton *m_btnLoadSubs;
+	QPushButton *m_btnSubSettings;
 
-    QTimer *m_timer;
-    obs_source_t *m_currentSource;
-    bool m_isSeeking;
-    uint32_t m_currentSubColor;
+	PlaylistTableWidget *m_table;
+	QPushButton *m_btnCue;
+	QPushButton *m_btnAdd;
+	QMenu *m_menuAdd;
+	QPushButton *m_btnRemove;
+	QPushButton *m_btnUp;
+	QPushButton *m_btnDown;
+	QLabel *m_labelTotalDuration;
 
-    MpvSubSettingsDialog *m_subDialog;
+	QTimer *m_timer;
+	MpvSubSettingsDialog *m_subDialog;
+	obs_weak_source_t *m_currentWeakSource = nullptr;
+	bool m_shuttingDown = false;
+	uint64_t m_lastRevision = 0;
+	int m_lastCurrentIndex = -1;
+	enum obs_media_state m_lastState = OBS_MEDIA_STATE_NONE;
+	bool m_locked = false;
+	int m_ticks = 0;
 
-    void updateUiFromSource();
-    void updateSourceList();
-    
-    // New slots
-    void onPauseClicked();
-    void onRestartClicked();
-    void onRestartFadeClicked();
-    void updateTimer();
-    void saveSettings(); // Generic saver
+	void resizeEvent(QResizeEvent *event) override;
+	bool eventFilter(QObject *object, QEvent *event) override;
+	static void onFrontendEvent(enum obs_frontend_event event, void *data);
 
-    QString formatTime(double seconds);
-    double parseTime(const QString &text);
-    void populateTracks(QComboBox *combo, const char *type);
+	void setCurrentSource(obs_source_t *source);
+	void updateSourceList();
+	void updateUiFromSource();
+	void updateItemControls();
+	void updateLiveView();
+	void updateListButtons();
+	void fillAddMenu();
+	QWidget *createLivePart(QWidget *content);
+	QWidget *createSetupPart(QWidget *content);
+	void setSourceFlag(const char *key, bool value);
+	int targetRow(const MpvSourceRef &source) const;
+
+	static QString formatTime(double seconds);
 };

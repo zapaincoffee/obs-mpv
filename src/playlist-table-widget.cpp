@@ -1,6 +1,5 @@
 #include "playlist-table-widget.hpp"
 #include "mpv-dock.hpp"
-#include "obs-mpv-source.hpp"
 
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -8,29 +7,32 @@
 #include <QApplication>
 #include <QDrag>
 
-PlaylistTableWidget::PlaylistTableWidget(MpvControlDock *dock, QWidget *parent)
-: QTableWidget(parent), m_dock(dock)
+PlaylistTableWidget::PlaylistTableWidget(MpvControlDock *dock, QWidget *parent) : QTableWidget(parent), m_dock(dock)
 {
 	setAcceptDrops(true);
 	setDragDropMode(QAbstractItemView::InternalMove);
 	setDragDropOverwriteMode(false);
 }
 
-void PlaylistTableWidget::dragEnterEvent(QDragEnterEvent *event) {
-	if (event->mimeData()->hasUrls() || event->source() == this) {
+void PlaylistTableWidget::dragEnterEvent(QDragEnterEvent *event)
+{
+	if (!m_dock->isLocked() && (event->mimeData()->hasUrls() || event->source() == this)) {
 		event->acceptProposedAction();
 	}
 }
 
-void PlaylistTableWidget::dragMoveEvent(QDragMoveEvent *event) {
-	if (event->mimeData()->hasUrls() || event->source() == this) {
+void PlaylistTableWidget::dragMoveEvent(QDragMoveEvent *event)
+{
+	if (!m_dock->isLocked() && (event->mimeData()->hasUrls() || event->source() == this)) {
 		event->acceptProposedAction();
 	}
 }
 
-void PlaylistTableWidget::dropEvent(QDropEvent *event) {
-	ObsMpvSource *source = m_dock->getCurrentMpvSource();
-	if (!source) return;
+void PlaylistTableWidget::dropEvent(QDropEvent *event)
+{
+	const MpvSourceRef source = m_dock->getCurrentMpvSource();
+	if (!source || m_dock->isLocked())
+		return;
 
 	if (event->mimeData()->hasUrls()) {
 		std::vector<std::string> paths;
@@ -44,18 +46,26 @@ void PlaylistTableWidget::dropEvent(QDropEvent *event) {
 			m_dock->updatePlaylistTable();
 		}
 		event->accept();
-        return; // Prevent QTableWidget default handling
+		return; // Prevent QTableWidget default handling
 	} else if (event->source() == this) {
 		int fromRow = selectionModel()->currentIndex().row();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 		int toRow = indexAt(event->position().toPoint()).row();
-		if (toRow == -1) toRow = rowCount() - 1;
+#else
+		int toRow = indexAt(event->pos()).row();
+#endif
+		if (toRow == -1)
+			toRow = rowCount() - 1;
 
 		performInternalMove(fromRow, toRow);
 		event->accept();
 	}
 }
 
-void PlaylistTableWidget::startDrag(Qt::DropActions /*supportedActions*/) {
+void PlaylistTableWidget::startDrag(Qt::DropActions /*supportedActions*/)
+{
+	if (m_dock->isLocked())
+		return;
 	QDrag *drag = new QDrag(this);
 	QMimeData *mimeData = new QMimeData;
 	mimeData->setText("internal-move"); // Dummy data
@@ -63,25 +73,23 @@ void PlaylistTableWidget::startDrag(Qt::DropActions /*supportedActions*/) {
 	drag->exec(Qt::MoveAction);
 }
 
-void PlaylistTableWidget::performInternalMove(int from, int to) {
-	ObsMpvSource *source = m_dock->getCurrentMpvSource();
-	if (!source) return;
+void PlaylistTableWidget::performInternalMove(int from, int to)
+{
+	const MpvSourceRef source = m_dock->getCurrentMpvSource();
+	if (!source)
+		return;
 
-	if (from != to) {
+	if (from >= 0 && from != to) {
 		source->playlist_move(from, to);
 		m_dock->updatePlaylistTable();
-		setCurrentCell(to, 0);
+		m_dock->selectRow(to);
 	}
 }
 
 void PlaylistTableWidget::mouseDoubleClickEvent(QMouseEvent *event)
 {
-	QTableWidgetItem *item = itemAt(event->pos());
-	if (item) {
-		ObsMpvSource *source = m_dock->getCurrentMpvSource();
-		if (source) {
-			source->playlist_play(item->row());
-		}
-	}
+	const int row = indexAt(event->pos()).row();
+	if (row >= 0)
+		m_dock->cueRow(row); // Never plays, a double click is too easy to make by mistake
 	QTableWidget::mouseDoubleClickEvent(event);
 }

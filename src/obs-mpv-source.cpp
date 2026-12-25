@@ -1,979 +1,647 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include "obs-mpv-source.hpp"
+#include "hdr-lut.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <locale>
+#include <memory>
+#include <sstream>
 #include <util/platform.h>
 #include <util/threading.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#ifndef _WIN32
-#include <unistd.h>
-#endif
-#include <cstdio>
-#include <cstdarg>
-#include <cmath>
-#include <algorithm>
+#include <util/util_uint64.h>
+#include <obs-frontend-api.h>
 #include <plugin-support.h>
-#include <cinttypes>
-#include <chrono>
 
-#ifdef _WIN32
-#define NOMINMAX
-#include <windows.h>
-#include <io.h>
-#else
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <unistd.h>
-#endif
+namespace {
 
-#define S_FILE_PATH "file_path"
+// reply_userdata of asynchronous requests. Load requests use their load id.
+constexpr uint64_t REPLY_NONE = 0;
+constexpr uint64_t REPLY_SEEK = UINT64_MAX;
 
-struct obs_source_info mpv_source_info = {
-	.id = "mpv_source",
-	.type = OBS_SOURCE_TYPE_INPUT,
-	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_CONTROLLABLE_MEDIA,
-	.get_name = ObsMpvSource::obs_get_name,
-	.create = ObsMpvSource::obs_create,
-	.destroy = ObsMpvSource::obs_destroy,
-	.get_width = ObsMpvSource::obs_get_width,
-	.get_height = ObsMpvSource::obs_get_height,
-	.get_properties = ObsMpvSource::obs_get_properties,
-	        .update = ObsMpvSource::obs_properties_update,
-	        .activate = ObsMpvSource::obs_activate,
-	        .deactivate = ObsMpvSource::obs_deactivate,
-	        .video_tick = ObsMpvSource::obs_video_tick,	.save = ObsMpvSource::obs_save,
-	.media_play_pause = ObsMpvSource::obs_media_play_pause,
-	.media_stop = ObsMpvSource::obs_media_stop,
-	.media_get_duration = ObsMpvSource::obs_media_get_duration,
-	.media_get_time = ObsMpvSource::obs_media_get_time,
-	.media_set_time = ObsMpvSource::obs_media_set_time,
-	.media_get_state = ObsMpvSource::obs_media_get_state,
-};
-const char *ObsMpvSource::obs_get_name(void*) { return "MPV Source"; }
+// OBS has no layouts for other channel counts, so let mpv remix to these
+constexpr const char *OBS_CHANNEL_LAYOUTS = "7.1,5.1,4.1,4.0,2.1,stereo,mono";
 
-void *ObsMpvSource::obs_create(obs_data_t *settings, obs_source_t *source) {
-	return new ObsMpvSource(source, settings);
+constexpr uint64_t NS_PER_SEC = 1000000000ULL;
+constexpr uint64_t NS_PER_MS = 1000000ULL;
+
+std::string format_number(double value)
+{
+	// std::to_string() depends on the global locale (decimal comma)
+	std::ostringstream out;
+	out.imbue(std::locale::classic());
+	out.precision(6);
+	out << std::fixed << value;
+	return out.str();
 }
 
-void ObsMpvSource::obs_destroy(void *data) { delete static_cast<ObsMpvSource *>(data); }
+std::string file_name(const std::string &path)
+{
+	const size_t slash = path.find_last_of("/\\");
+	return slash == std::string::npos ? path : path.substr(slash + 1);
+}
 
-obs_properties_t *ObsMpvSource::obs_get_properties(void *) {
+const mpv_node *map_get(const mpv_node &map, const char *key)
+{
+	if (map.format != MPV_FORMAT_NODE_MAP)
+		return nullptr;
+	for (int i = 0; i < map.u.list->num; i++) {
+		if (strcmp(map.u.list->keys[i], key) == 0)
+			return &map.u.list->values[i];
+	}
+	return nullptr;
+}
+
+std::string map_string(const mpv_node &map, const char *key)
+{
+	const mpv_node *node = map_get(map, key);
+	return node && node->format == MPV_FORMAT_STRING ? node->u.string : "";
+}
+
+int64_t map_int(const mpv_node &map, const char *key, int64_t fallback = 0)
+{
+	const mpv_node *node = map_get(map, key);
+	return node && node->format == MPV_FORMAT_INT64 ? node->u.int64 : fallback;
+}
+
+double map_double(const mpv_node &map, const char *key)
+{
+	const mpv_node *node = map_get(map, key);
+	return node && node->format == MPV_FORMAT_DOUBLE ? node->u.double_ : 0.0;
+}
+
+bool map_flag(const mpv_node &map, const char *key)
+{
+	const mpv_node *node = map_get(map, key);
+	return node && node->format == MPV_FORMAT_FLAG && node->u.flag;
+}
+
+using NamedArgs = std::vector<std::pair<const char *, std::string>>;
+
+// Builds a "loadfile" command. Named arguments are used because the position of
+// "options" differs between mpv versions.
+template<typename Run> int run_loadfile(const std::string &path, const NamedArgs &options, Run run)
+{
+	std::vector<char *> option_keys;
+	std::vector<mpv_node> option_values;
+	for (const auto &option : options) {
+		mpv_node value = {};
+		value.format = MPV_FORMAT_STRING;
+		value.u.string = const_cast<char *>(option.second.c_str());
+		option_keys.push_back(const_cast<char *>(option.first));
+		option_values.push_back(value);
+	}
+	mpv_node_list option_list = {(int)option_values.size(), option_values.data(), option_keys.data()};
+
+	const char *keys[] = {"name", "url", "flags", "options"};
+	mpv_node values[4] = {};
+	values[0].format = values[1].format = values[2].format = MPV_FORMAT_STRING;
+	values[0].u.string = const_cast<char *>("loadfile");
+	values[1].u.string = const_cast<char *>(path.c_str());
+	values[2].u.string = const_cast<char *>("replace");
+	values[3].format = MPV_FORMAT_NODE_MAP;
+	values[3].u.list = &option_list;
+
+	mpv_node_list list = {4, values, const_cast<char **>(keys)};
+	mpv_node command = {};
+	command.format = MPV_FORMAT_NODE_MAP;
+	command.u.list = &list;
+	return run(&command);
+}
+
+enum speaker_layout get_speaker_layout(uint32_t channels)
+{
+	switch (channels) {
+	case 1:
+		return SPEAKERS_MONO;
+	case 2:
+		return SPEAKERS_STEREO;
+	case 3:
+		return SPEAKERS_2POINT1;
+	case 4:
+		return SPEAKERS_4POINT0;
+	case 5:
+		return SPEAKERS_4POINT1;
+	case 6:
+		return SPEAKERS_5POINT1;
+	case 8:
+		return SPEAKERS_7POINT1;
+	default:
+		return SPEAKERS_UNKNOWN;
+	}
+}
+
+uint32_t read_u16(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8;
+}
+
+uint32_t read_u32(const uint8_t *p)
+{
+	return read_u16(p) | read_u16(p + 2) << 16;
+}
+
+// Splits the byte stream written by mpv's "pcm" output into float samples. mpv
+// writes a WAV header each time it opens the output, which tells exactly where
+// the format changes and what the new format is.
+class PcmStream {
+public:
+	uint32_t channels = 0;
+	uint32_t rate = 0;
+
+	// Calls samples(data, bytes) for PCM and format_changed() before a new format applies
+	template<typename Samples, typename FormatChanged>
+	void feed(const uint8_t *data, size_t size, Samples samples, FormatChanged format_changed)
+	{
+		m_pending.insert(m_pending.end(), data, data + size);
+
+		size_t done = 0;
+		while (done < m_pending.size()) {
+			const size_t header = find_header(done);
+			if (header > done && channels > 0)
+				samples(m_pending.data() + done, header - done);
+			done = header;
+			if (done == m_pending.size())
+				break;
+
+			const size_t length = parse_header(done, format_changed);
+			if (length == 0)
+				break; // Incomplete, wait for more data
+			done += length;
+		}
+		m_pending.erase(m_pending.begin(), m_pending.begin() + (ptrdiff_t)done);
+	}
+
+private:
+	std::vector<uint8_t> m_pending;
+
+	// Position of the next (possibly still incomplete) header, or the end of the data
+	size_t find_header(size_t from) const
+	{
+		static const char magic[] = "RIFF....WAVEfmt ";
+		for (size_t pos = from; pos < m_pending.size(); pos++) {
+			const void *hit = memchr(m_pending.data() + pos, 'R', m_pending.size() - pos);
+			if (!hit)
+				break;
+			pos = (size_t)(static_cast<const uint8_t *>(hit) - m_pending.data());
+			const size_t available = std::min<size_t>(16, m_pending.size() - pos);
+			size_t i = 0;
+			while (i < available && (magic[i] == '.' || m_pending[pos + i] == (uint8_t)magic[i]))
+				i++;
+			if (i == available)
+				return pos;
+		}
+		return m_pending.size();
+	}
+
+	template<typename FormatChanged> size_t parse_header(size_t start, FormatChanged format_changed)
+	{
+		const uint8_t *p = m_pending.data() + start;
+		const size_t available = m_pending.size() - start;
+		if (available < 28)
+			return 0;
+
+		size_t pos = 12;
+		while (pos + 8 <= available) {
+			if (memcmp(p + pos, "data", 4) == 0) {
+				channels = read_u16(p + 22);
+				rate = read_u32(p + 24);
+				format_changed();
+				return pos + 8;
+			}
+			pos += 8 + (size_t)read_u32(p + pos + 4);
+		}
+		return 0;
+	}
+};
+
+} // namespace
+
+/* ------------------------------------------------------------------------- */
+/* OBS source definition                                                     */
+
+struct obs_source_info ObsMpvSource::make_source_info()
+{
+	using Self = ObsMpvSource;
+	struct obs_source_info info = {};
+	info.id = "mpv_source";
+	info.type = OBS_SOURCE_TYPE_INPUT;
+	info.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CONTROLLABLE_MEDIA;
+	info.icon_type = OBS_ICON_TYPE_MEDIA;
+	info.get_name = [](void *) {
+		return "MPV Source";
+	};
+	info.create = [](obs_data_t *settings, obs_source_t *source) -> void * {
+		return new Self(source, settings);
+	};
+	info.destroy = [](void *data) {
+		delete static_cast<Self *>(data);
+	};
+	info.get_width = [](void *data) {
+		return static_cast<Self *>(data)->m_width.load();
+	};
+	info.get_height = [](void *data) {
+		return static_cast<Self *>(data)->m_height.load();
+	};
+	info.get_defaults = get_defaults;
+	info.get_properties = get_properties;
+	info.update = [](void *data, obs_data_t *settings) {
+		static_cast<Self *>(data)->update(settings);
+	};
+	info.activate = [](void *data) {
+		static_cast<Self *>(data)->on_activate();
+	};
+	info.deactivate = [](void *data) {
+		static_cast<Self *>(data)->on_deactivate();
+	};
+	info.save = [](void *data, obs_data_t *settings) {
+		static_cast<Self *>(data)->save_playlist(settings);
+	};
+	info.media_play_pause = [](void *data, bool pause) {
+		if (pause)
+			static_cast<Self *>(data)->pause();
+		else
+			static_cast<Self *>(data)->play();
+	};
+	info.media_restart = [](void *data) {
+		auto self = static_cast<Self *>(data);
+		self->playlist_play(std::max(self->get_current_index(), 0));
+	};
+	info.media_stop = [](void *data) {
+		static_cast<Self *>(data)->stop();
+	};
+	info.media_next = [](void *data) {
+		static_cast<Self *>(data)->playlist_next();
+	};
+	info.media_previous = [](void *data) {
+		static_cast<Self *>(data)->playlist_previous();
+	};
+	info.media_get_duration = [](void *data) {
+		return (int64_t)(static_cast<Self *>(data)->get_duration() * 1000.0);
+	};
+	info.media_get_time = [](void *data) {
+		return (int64_t)(static_cast<Self *>(data)->get_time_pos() * 1000.0);
+	};
+	info.media_set_time = [](void *data, int64_t ms) {
+		static_cast<Self *>(data)->seek((double)ms / 1000.0);
+	};
+	info.media_get_state = [](void *data) {
+		return static_cast<Self *>(data)->get_state();
+	};
+	return info;
+}
+
+void ObsMpvSource::get_defaults(obs_data_t *settings)
+{
+	const SubStyle style;
+	obs_data_set_default_bool(settings, "play_on_activate", true);
+	obs_data_set_default_bool(settings, "pause_on_deactivate", true);
+	obs_data_set_default_string(settings, "picture_size", "fit");
+	obs_data_set_default_string(settings, "picture_quality", "light");
+	obs_data_set_default_bool(settings, "hwdec", true);
+	obs_data_set_default_string(settings, "sub_font", style.font.c_str());
+	obs_data_set_default_string(settings, "sub_color", style.color.c_str());
+	obs_data_set_default_string(settings, "sub_shadow_color", style.shadow_color.c_str());
+	obs_data_set_default_int(settings, "sub_font_size", style.font_size);
+	obs_data_set_default_int(settings, "sub_shadow_offset", style.shadow_offset);
+	obs_data_set_default_double(settings, "sub_delay", 0.0);
+	obs_data_set_default_double(settings, "sub_scale", 1.0);
+	obs_data_set_default_double(settings, "sub_pos", 100.0);
+}
+
+obs_properties_t *ObsMpvSource::get_properties(void *)
+{
 	obs_properties_t *props = obs_properties_create();
+	obs_property_t *size = obs_properties_add_list(props, "picture_size", "Picture Size", OBS_COMBO_TYPE_LIST,
+						       OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(size, "Fit to canvas (black bars)", "fit");
+	obs_property_list_add_string(size, "Fill canvas (crops the picture)", "fill");
+	obs_property_list_add_string(size, "Size of each file", "file");
+	obs_property_t *quality = obs_properties_add_list(props, "picture_quality", "Picture Processing",
+							  OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(quality, "Light (low CPU load)", "light");
+	obs_property_list_add_string(quality, "High quality scaling (needs a fast CPU)", "high");
+	obs_properties_add_path(props, "emergency_image", "Emergency Still", OBS_PATH_FILE,
+				"Images (*.png *.jpg *.jpeg *.bmp *.tga *.webp);;All Files (*)", nullptr);
 	obs_properties_add_bool(props, "play_on_activate", "Play on Activate");
 	obs_properties_add_bool(props, "restart_on_activate", "Restart on Activate");
 	obs_properties_add_bool(props, "pause_on_deactivate", "Pause on Deactivate");
 	obs_properties_add_bool(props, "auto_obs_fps", "Auto Match OBS FPS");
+	obs_properties_add_bool(props, "downmix_to_stereo", "Downmix Audio to Stereo");
+	obs_properties_add_bool(props, "hwdec", "Use Hardware Decoding When Available");
 	return props;
 }
-void ObsMpvSource::obs_activate(void *data) {
-    auto self = static_cast<ObsMpvSource*>(data);
-    if (self->m_restart_on_activate) {
-        if (self->playlist_count() > 0) {
-             self->playlist_play(0);
-        } else {
-             self->seek(0);
-             self->play();
-        }
-    } else if (self->m_play_on_activate) {
-        if (self->is_idle() && self->playlist_count() > 0) {
-             self->playlist_play(0);
-        } else {
-             self->play();
-        }
-    }
-}
 
-void ObsMpvSource::obs_deactivate(void *data) {
-    auto self = static_cast<ObsMpvSource*>(data);
-    if (self->m_pause_on_deactivate) {
-        self->pause();
-    }
-}
+/* ------------------------------------------------------------------------- */
+/* Construction                                                              */
 
-void ObsMpvSource::obs_properties_update(void *data, obs_data_t *settings) {
-    auto self = static_cast<ObsMpvSource*>(data);
-    self->m_restart_on_activate = obs_data_get_bool(settings, "restart_on_activate");
-    self->m_play_on_activate = obs_data_get_bool(settings, "play_on_activate");
-    if (!obs_data_has_user_value(settings, "play_on_activate")) self->m_play_on_activate = true;
-    self->m_pause_on_deactivate = obs_data_get_bool(settings, "pause_on_deactivate");
-    if (!obs_data_has_user_value(settings, "pause_on_deactivate")) self->m_pause_on_deactivate = true;
-    self->m_auto_obs_fps = obs_data_get_bool(settings, "auto_obs_fps");
-    
-    self->load_playlist(settings);
-}
-void ObsMpvSource::on_mpv_render_update(void *ctx) { static_cast<ObsMpvSource*>(ctx)->m_redraw_needed = true; }
-void ObsMpvSource::on_mpv_wakeup(void *ctx) { static_cast<ObsMpvSource*>(ctx)->m_events_available = true; }
-void ObsMpvSource::on_mpv_audio_playback(void *, void *, int) {
-	// Unused in FIFO implementation
-}
+ObsMpvSource::ObsMpvSource(obs_source_t *source, obs_data_t *settings) : m_source(source)
+{
+	m_auto_obs_fps = obs_data_get_bool(settings, "auto_obs_fps");
+	m_restart_on_activate = obs_data_get_bool(settings, "restart_on_activate");
+	m_play_on_activate = obs_data_get_bool(settings, "play_on_activate");
+	m_pause_on_deactivate = obs_data_get_bool(settings, "pause_on_deactivate");
+	m_downmix_to_stereo = obs_data_get_bool(settings, "downmix_to_stereo");
+	m_hwdec = obs_data_get_bool(settings, "hwdec");
+	m_emergency_path = obs_data_get_string(settings, "emergency_image");
 
-void ObsMpvSource::obs_video_tick(void *data, float) {
-	auto self = static_cast<ObsMpvSource *>(data);
-	std::lock_guard<std::recursive_mutex> lock(self->m_render_mutex);
+	// mpv already delivers every frame when it is due. The frame queue of OBS would
+	// add the length of each pause shorter than 2 s as a lasting delay of the picture.
+	obs_source_set_async_unbuffered(m_source, true);
 
-	if (self->m_events_available) {
-		self->m_events_available = false;
-		self->handle_mpv_events();
+	if (init_mpv()) {
+		m_event_thread = std::thread(&ObsMpvSource::event_thread_func, this);
+		m_render_thread = std::thread(&ObsMpvSource::render_thread_func, this);
+	} else {
+		// Keep the source (and its saved playlist) alive, but without playback
+		obs_log(LOG_ERROR, "Failed to initialize mpv, playback is not available");
 	}
 
-	if (self->m_mpv_render_ctx) {
-		if (mpv_render_context_update(self->m_mpv_render_ctx) & MPV_RENDER_UPDATE_FRAME || self->m_redraw_needed) {
-			self->m_redraw_needed = false;
+	SubStyle style;
+	style.font = obs_data_get_string(settings, "sub_font");
+	style.color = obs_data_get_string(settings, "sub_color");
+	style.shadow_color = obs_data_get_string(settings, "sub_shadow_color");
+	style.font_size = (int)obs_data_get_int(settings, "sub_font_size");
+	style.shadow_offset = (int)obs_data_get_int(settings, "sub_shadow_offset");
+	set_sub_style(style);
+	apply_sub_adjustments(settings);
+	apply_picture_size(settings);
+	apply_quality(settings);
 
-			// Check dimensions before rendering to prevent flashing
-			int64_t w = 0, h = 0;
-			mpv_get_property(self->m_mpv, "width", MPV_FORMAT_INT64, &w);
-			mpv_get_property(self->m_mpv, "height", MPV_FORMAT_INT64, &h);
+	m_probe_thread = std::thread(&ObsMpvSource::probe_thread_func, this);
+	load_playlist(settings);
 
-			                        if (w <= 0 || h <= 0) return;
-			                        if ((uint32_t)w != self->m_width || (uint32_t)h != self->m_height) {
-			                                self->m_width = (uint32_t)w;
-			                                self->m_height = (uint32_t)h;
-			                                return; // Wait for next tick with correct size
-			                        }
-			
-			                        size_t stride = self->m_width * 4;
-			                        size_t needed_size = stride * self->m_height;
-			                        if (self->m_sw_buffer.size() != needed_size) {
-			                            self->m_sw_buffer.clear();
-			                            self->m_sw_buffer.resize(needed_size);
-			                        }
-			
-			                        int size[] = {(int)self->m_width, (int)self->m_height};
-			                        mpv_render_param p[] = {{MPV_RENDER_PARAM_SW_SIZE, size}, {MPV_RENDER_PARAM_SW_FORMAT, (void*)"rgba"}, {MPV_RENDER_PARAM_SW_STRIDE, &stride}, {MPV_RENDER_PARAM_SW_POINTER, self->m_sw_buffer.data()}, {MPV_RENDER_PARAM_INVALID, nullptr}};
-			
-			                        if (mpv_render_context_render(self->m_mpv_render_ctx, p) >= 0) {
-			                                struct obs_source_frame frame = {};
-			                                frame.data[0] = self->m_sw_buffer.data();
-			                                frame.linesize[0] = (uint32_t)stride;
-			                                frame.width = self->m_width;
-			                                frame.height = self->m_height;
-			                                frame.format = VIDEO_FORMAT_RGBA;
-			                                frame.timestamp = os_gettime_ns();
-				if (!self->m_av_sync_started) {
-					self->m_av_sync_started = true;
-					self->m_audio_start_ts = frame.timestamp;
-					self->m_total_audio_frames = 0;
-					blog(LOG_INFO, "A/V sync started. First video frame TS: %" PRIu64, (uint64_t)self->m_audio_start_ts);
-				}
-
-				obs_source_output_video(self->m_source, &frame);
-			}
-		}
-	}
+	m_hotkey_play = obs_hotkey_register_source(m_source, "MPV.Play", "MPV: Play", on_hotkey, this);
+	m_hotkey_pause = obs_hotkey_register_source(m_source, "MPV.Pause", "MPV: Pause", on_hotkey, this);
+	m_hotkey_stop = obs_hotkey_register_source(m_source, "MPV.Stop", "MPV: Stop", on_hotkey, this);
+	m_hotkey_next = obs_hotkey_register_source(m_source, "MPV.Next", "MPV: Play Next Item", on_hotkey, this);
+	m_hotkey_prev = obs_hotkey_register_source(m_source, "MPV.Prev", "MPV: Play Previous Item", on_hotkey, this);
+	m_hotkey_emergency =
+		obs_hotkey_register_source(m_source, "MPV.Emergency", "MPV: Emergency Still", on_hotkey, this);
+	m_hotkey_toggle = obs_hotkey_register_source(m_source, "MPV.PlayPause", "MPV: Pause / Resume", on_hotkey, this);
+	m_hotkey_cue_up = obs_hotkey_register_source(m_source, "MPV.CueUp", "MPV: Move Next Item Up", on_hotkey, this);
+	m_hotkey_cue_down =
+		obs_hotkey_register_source(m_source, "MPV.CueDown", "MPV: Move Next Item Down", on_hotkey, this);
+	m_hotkey_restart =
+		obs_hotkey_register_source(m_source, "MPV.Restart", "MPV: Restart Current Item", on_hotkey, this);
+	m_hotkey_volume_up = obs_hotkey_register_source(m_source, "MPV.VolumeUp", "MPV: Volume Up", on_hotkey, this);
+	m_hotkey_volume_down =
+		obs_hotkey_register_source(m_source, "MPV.VolumeDown", "MPV: Volume Down", on_hotkey, this);
 }
 
-void ObsMpvSource::on_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *, bool pressed) {
-
-	if (!pressed) return;
-
-	auto self = static_cast<ObsMpvSource*>(data);
-
-	if (id == self->m_hotkey_play) self->play();
-
-	else if (id == self->m_hotkey_pause) self->pause();
-
-	else if (id == self->m_hotkey_stop) self->stop();
-
-	else if (id == self->m_hotkey_next) self->playlist_next();
-
-	else if (id == self->m_hotkey_prev) {
-
-		if (self->m_current_index > 0) self->playlist_play(self->m_current_index - 1);
-
-	}
-
-}
-
-
-
-ObsMpvSource::ObsMpvSource(obs_source_t *source, obs_data_t *settings) : m_source(source), m_width(0), m_height(0), m_events_available(false), m_redraw_needed(false), m_stop_audio_thread(false), m_flush_audio_buffer(false), m_av_sync_started(false), m_sample_rate(48000), m_channels(2), m_current_index(-1), m_is_loading(false), m_total_audio_frames(0), m_audio_start_ts(0) {
-
-	// Setup FIFO/Pipe for audio
-
-	char fifo_path[256];
-
-#ifdef _WIN32
-
-	snprintf(fifo_path, sizeof(fifo_path), "\\\\.\\pipe\\obs_mpv_audio_%p", this);
-
-	m_fifo_path = fifo_path;
-
-	m_pipe_handle = CreateNamedPipeA(
-
-		m_fifo_path.c_str(),
-
-		PIPE_ACCESS_INBOUND,
-
-		PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-
-		1,
-
-		4096 * 32,
-
-		4096 * 32,
-
-		0,
-
-		NULL
-
-	);
-
-#else
-
-	snprintf(fifo_path, sizeof(fifo_path), "/tmp/obs_mpv_audio_%p", this);
-
-	m_fifo_path = fifo_path;
-
-	mkfifo(m_fifo_path.c_str(), 0666);
-
-#endif
-
-
-
+bool ObsMpvSource::init_mpv()
+{
 	m_mpv = mpv_create();
+	if (!m_mpv)
+		return false;
 
 	mpv_request_log_messages(m_mpv, "info");
+	mpv_set_option_string(m_mpv, "vo", "libmpv");
+	mpv_set_option_string(m_mpv, "hwdec", m_hwdec ? "auto-copy-safe" : "no");
+	// Keep the audio going and drop pictures if the computer is too slow
+	mpv_set_option_string(m_mpv, "framedrop", "decoder+vo");
+	mpv_set_option_string(m_mpv, "demuxer-max-bytes", "64MiB");
+	mpv_set_option_string(m_mpv, "demuxer-max-back-bytes", "16MiB");
+	mpv_set_option_string(m_mpv, "idle", "yes");
+	// Hold the last frame between files instead of blanking the output
+	mpv_set_option_string(m_mpv, "keep-open", "yes");
+	// Keep subtitles in the picture, the bars may be masked off in a cinema
+	mpv_set_option_string(m_mpv, "sub-use-margins", "no");
+	mpv_set_option_string(m_mpv, "audio-format", "float");
+	mpv_set_option_string(m_mpv, "audio-channels", m_downmix_to_stereo ? "stereo" : OBS_CHANNEL_LAYOUTS);
 
-
-
-	// Get OBS audio sample rate
-
-	obs_audio_info oai;
-
-	if (obs_get_audio_info(&oai)) {
-
-		m_sample_rate = oai.samples_per_sec;
-
+	if (open_audio_pipe()) {
+		mpv_set_option_string(m_mpv, "ao", "pcm");
+		mpv_set_option_string(m_mpv, "ao-pcm-file", m_pipe_path.c_str());
+		mpv_set_option_string(m_mpv, "ao-pcm-waveheader", "yes"); // Required by PcmStream
+		m_audio_thread = std::thread(&ObsMpvSource::audio_thread_func, this);
+	} else {
+		obs_log(LOG_ERROR, "Failed to create the audio pipe, playing without audio");
+		mpv_set_option_string(m_mpv, "ao", "null");
 	}
 
+	int error = mpv_initialize(m_mpv);
+	if (error >= 0) {
+		mpv_render_param params[] = {
+			{MPV_RENDER_PARAM_API_TYPE, const_cast<char *>(MPV_RENDER_API_TYPE_SW)},
+			{MPV_RENDER_PARAM_INVALID, nullptr},
+		};
+		error = mpv_render_context_create(&m_render_ctx, m_mpv, params);
+	}
+	if (error < 0) {
+		obs_log(LOG_ERROR, "mpv: %s", mpv_error_string(error));
+		m_render_ctx = nullptr;
+		mpv_terminate_destroy(m_mpv);
+		m_mpv = nullptr;
+		return false;
+	}
 
+	mpv_render_context_set_update_callback(m_render_ctx, on_mpv_render_update, this);
 
-	mpv_set_option_string(m_mpv, "vo", "libmpv");
+	mpv_observe_property(m_mpv, 0, "time-pos", MPV_FORMAT_DOUBLE);
+	mpv_observe_property(m_mpv, 0, "duration", MPV_FORMAT_DOUBLE);
+	mpv_observe_property(m_mpv, 0, "pause", MPV_FORMAT_FLAG);
+	mpv_observe_property(m_mpv, 0, "eof-reached", MPV_FORMAT_FLAG);
+	mpv_observe_property(m_mpv, 0, "track-list", MPV_FORMAT_NONE);
+	mpv_observe_property(m_mpv, 0, "dwidth", MPV_FORMAT_NONE);
+	mpv_observe_property(m_mpv, 0, "dheight", MPV_FORMAT_NONE);
+	return true;
+}
 
-	mpv_set_option_string(m_mpv, "hwdec", "no");
+ObsMpvSource::~ObsMpvSource()
+{
+	m_stopping = true;
 
-	mpv_set_option_string(m_mpv, "sws-allow-zimg", "no");
+	{
+		std::lock_guard<std::mutex> lock(m_probe_mutex);
+		m_probe_queue.clear();
+	}
+	m_probe_cond.notify_all();
+	if (m_probe_thread.joinable())
+		m_probe_thread.join();
 
+	{
+		std::lock_guard<std::mutex> lock(m_render_mutex);
+		m_render_stop = true;
+	}
+	m_render_cond.notify_all();
+	if (m_render_thread.joinable())
+		m_render_thread.join();
 
+	if (m_mpv)
+		mpv_wakeup(m_mpv);
+	if (m_event_thread.joinable())
+		m_event_thread.join();
 
-	// Configure Audio to FIFO (RAW PCM)
+	// The audio thread has to keep reading until mpv is gone, or mpv could block on a full pipe
+	m_audio_discard = true;
+	if (m_render_ctx)
+		mpv_render_context_free(m_render_ctx);
+	if (m_mpv)
+		mpv_terminate_destroy(m_mpv);
 
-	mpv_set_option_string(m_mpv, "ao", "pcm");
+	m_audio_stop = true;
+	if (m_audio_thread.joinable())
+		m_audio_thread.join();
+	close_audio_pipe();
+}
 
-	mpv_set_option_string(m_mpv, "ao-pcm-file", m_fifo_path.c_str());
+/* ------------------------------------------------------------------------- */
+/* Settings                                                                  */
 
-	mpv_set_option_string(m_mpv, "ao-pcm-format", "float");
+void ObsMpvSource::set_property(const char *name, const char *value)
+{
+	if (m_mpv)
+		mpv_set_property_async(m_mpv, REPLY_NONE, name, MPV_FORMAT_STRING, &value);
+}
 
+void ObsMpvSource::set_property(const char *name, double value)
+{
+	if (m_mpv)
+		mpv_set_property_async(m_mpv, REPLY_NONE, name, MPV_FORMAT_DOUBLE, &value);
+}
 
-
-	// Keep multi-channel support but set defaults
-
-	mpv_set_option_string(m_mpv, "audio-format", "float");
-
-	mpv_set_option_string(m_mpv, "keep-open", "yes");
-
-
-
-	mpv_initialize(m_mpv);
-
-
-
-	// Load Sub Settings
-
-	m_sub_style.font = obs_data_get_string(settings, "sub_font");
-
-	if (m_sub_style.font.empty()) m_sub_style.font = "Arial";
-
-	m_sub_style.color = obs_data_get_string(settings, "sub_color");
-
-	if (m_sub_style.color.empty()) m_sub_style.color = "#FFFFFF";
-
-	m_sub_style.shadow_color = obs_data_get_string(settings, "sub_shadow_color");
-
-	if (m_sub_style.shadow_color.empty()) m_sub_style.shadow_color = "#000000";
-
-	m_sub_style.font_size = (int)obs_data_get_int(settings, "sub_font_size");
-
-	if (m_sub_style.font_size <= 0) m_sub_style.font_size = 55;
-
-	m_sub_style.shadow_offset = (int)obs_data_get_int(settings, "sub_shadow_offset");
-
-	
-
-	set_sub_style(m_sub_style);
-
-
-
-	int adv = 1;
-
-	mpv_render_param p[] = {{MPV_RENDER_PARAM_API_TYPE, (void *)MPV_RENDER_API_TYPE_SW}, {MPV_RENDER_PARAM_ADVANCED_CONTROL, &adv}, {MPV_RENDER_PARAM_INVALID, nullptr}};
-
-	mpv_render_context_create(&m_mpv_render_ctx, m_mpv, p);
-
-
-
-	mpv_set_wakeup_callback(m_mpv, on_mpv_wakeup, this);
-
-	mpv_render_context_set_update_callback(m_mpv_render_ctx, on_mpv_render_update, this);
-
-
-
-	m_auto_obs_fps = obs_data_get_bool(settings, "auto_obs_fps");
+void ObsMpvSource::update(obs_data_t *settings)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
 
 	m_restart_on_activate = obs_data_get_bool(settings, "restart_on_activate");
-
 	m_play_on_activate = obs_data_get_bool(settings, "play_on_activate");
-
-	if (!obs_data_has_user_value(settings, "play_on_activate")) m_play_on_activate = true;
-
 	m_pause_on_deactivate = obs_data_get_bool(settings, "pause_on_deactivate");
+	m_auto_obs_fps = obs_data_get_bool(settings, "auto_obs_fps");
+	if (!m_auto_obs_fps)
+		m_fps_change_blocked = false;
 
-	if (!obs_data_has_user_value(settings, "pause_on_deactivate")) m_pause_on_deactivate = true;
-
-
-
-		load_playlist(settings);
-
-
-
-	
-
-
-
-		// Register Hotkeys
-
-
-
-		m_hotkey_play = obs_hotkey_register_source(m_source, "MPV.Play", "MPV: Play", on_hotkey, this);
-
-
-
-		m_hotkey_pause = obs_hotkey_register_source(m_source, "MPV.Pause", "MPV: Pause", on_hotkey, this);
-
-
-
-		m_hotkey_stop = obs_hotkey_register_source(m_source, "MPV.Stop", "MPV: Stop", on_hotkey, this);
-
-
-
-		m_hotkey_next = obs_hotkey_register_source(m_source, "MPV.Next", "MPV: Next File", on_hotkey, this);
-
-
-
-		m_hotkey_prev = obs_hotkey_register_source(m_source, "MPV.Prev", "MPV: Previous File", on_hotkey, this);
-
-
-
-	
-
-
-
-		m_audio_thread = std::thread(&ObsMpvSource::audio_thread_func, this);
-
-}
-ObsMpvSource::~ObsMpvSource() {
-	m_stop_audio_thread = true;
-	if (m_audio_thread.joinable()) m_audio_thread.join();
-
-	#ifdef _WIN32
-	if (m_pipe_handle != INVALID_HANDLE_VALUE) {
-		DisconnectNamedPipe(m_pipe_handle);
-		CloseHandle(m_pipe_handle);
-	}
-	#else
-	unlink(m_fifo_path.c_str());
-	#endif
-
-	if (m_mpv_render_ctx) mpv_render_context_free(m_mpv_render_ctx);
-	mpv_terminate_destroy(m_mpv);
-}
-
-void ObsMpvSource::audio_thread_func() {
-	const size_t chunk_size = 4096;
-	std::vector<uint8_t> buf(chunk_size);
-
-#ifdef _WIN32
-	if (m_pipe_handle == INVALID_HANDLE_VALUE) return;
-	BOOL connected = ConnectNamedPipe(m_pipe_handle, NULL) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
-
-	while (!m_stop_audio_thread && connected) {
-		if (m_flush_audio_buffer) {
-			COMMTIMEOUTS timeouts = {0};
-			timeouts.ReadIntervalTimeout = MAXDWORD;
-			timeouts.ReadTotalTimeoutConstant = 1;
-			timeouts.ReadTotalTimeoutMultiplier = 0;
-			SetCommTimeouts(m_pipe_handle, &timeouts);
-
-			DWORD bytes_read_drain = 0;
-			while (ReadFile(m_pipe_handle, buf.data(), (DWORD)chunk_size, &bytes_read_drain, NULL) && bytes_read_drain > 0);
-			
-			std::lock_guard<std::mutex> lock(m_audio_mutex);
-			m_audio_queue.clear();
-			m_flush_audio_buffer = false;
-
-			timeouts.ReadTotalTimeoutConstant = 0;
-			SetCommTimeouts(m_pipe_handle, &timeouts);
-		}
-
-		DWORD bytes_read = 0;
-		BOOL success = ReadFile(m_pipe_handle, buf.data(), (DWORD)chunk_size, &bytes_read, NULL);
-
-		if (success && bytes_read > 0) {
-			std::lock_guard<std::mutex> lock(m_audio_mutex);
-			m_audio_queue.insert(m_audio_queue.end(), buf.begin(), buf.begin() + bytes_read);
-		}
-		
-		if (m_av_sync_started) {
-			uint32_t rate = m_sample_rate;
-			int chans = m_channels;
-			uint64_t start_ts = m_audio_start_ts;
-			
-			std::lock_guard<std::mutex> lock(m_audio_mutex);
-			uint64_t now = os_gettime_ns();
-			if (now >= start_ts && rate > 0 && chans > 0) {
-				uint64_t elapsed_ns = now - start_ts;
-				uint64_t target_frames = util_mul_div64(elapsed_ns, rate, 1000000000ULL);
-				target_frames += rate / 10; // 100ms buffer ahead
-
-				while (m_audio_queue.size() >= (size_t)(chans * sizeof(float)) && m_total_audio_frames < target_frames) {
-					// Adaptive chunk size to ensure we don't split a single multi-channel frame
-					size_t current_chunk = std::min(m_audio_queue.size(), chunk_size);
-					current_chunk -= (current_chunk % (chans * sizeof(float)));
-					if (current_chunk == 0) break;
-
-					struct obs_source_audio audio = {};
-					audio.samples_per_sec = rate;
-					
-					if (chans == 1) audio.speakers = SPEAKERS_MONO;
-					else if (chans == 3) audio.speakers = SPEAKERS_2POINT1;
-					else if (chans == 4) audio.speakers = SPEAKERS_4POINT0;
-					else if (chans == 5) audio.speakers = SPEAKERS_4POINT1;
-					else if (chans == 6) audio.speakers = SPEAKERS_5POINT1;
-					else if (chans == 8) audio.speakers = SPEAKERS_7POINT1;
-					else audio.speakers = SPEAKERS_STEREO;
-
-					audio.format = AUDIO_FORMAT_FLOAT;
-					
-					std::vector<uint8_t> out_buf(m_audio_queue.begin(), m_audio_queue.begin() + current_chunk);
-					m_audio_queue.erase(m_audio_queue.begin(), m_audio_queue.begin() + current_chunk);
-					
-					uint32_t frames = (uint32_t)(current_chunk / sizeof(float) / chans);
-					audio.data[0] = out_buf.data();
-					audio.frames = frames;
-					audio.timestamp = start_ts + util_mul_div64(m_total_audio_frames, 1000000000ULL, rate);
-
-					m_total_audio_frames += frames;
-					obs_source_output_audio(m_source, &audio);
-				}
-			}
-		}
-	}
-	DisconnectNamedPipe(m_pipe_handle);
-#else
-	int fd = open(m_fifo_path.c_str(), O_RDONLY | O_NONBLOCK);
-	int retries = 50;
-	while (fd < 0 && !m_stop_audio_thread && retries-- > 0) {
-		fd = open(m_fifo_path.c_str(), O_RDONLY | O_NONBLOCK);
-		std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	}
-	if (fd < 0) return;
-
-	while (!m_stop_audio_thread) {
-		if (m_flush_audio_buffer) {
-			while (read(fd, buf.data(), chunk_size) > 0);
-			std::lock_guard<std::mutex> lock(m_audio_mutex);
-			m_audio_queue.clear();
-			m_flush_audio_buffer = false;
-		}
-
-		ssize_t bytes_read = read(fd, buf.data(), chunk_size);
-		if (bytes_read > 0) {
-			std::lock_guard<std::mutex> lock(m_audio_mutex);
-			m_audio_queue.insert(m_audio_queue.end(), buf.begin(), buf.begin() + bytes_read);
-		} else {
-			std::this_thread::sleep_for(std::chrono::milliseconds(5));
-		}
-
-		if (m_av_sync_started) {
-			uint32_t rate = m_sample_rate;
-			int chans = m_channels;
-			uint64_t start_ts = m_audio_start_ts;
-
-			std::lock_guard<std::mutex> lock(m_audio_mutex);
-			uint64_t now = os_gettime_ns();
-			if (now >= start_ts && rate > 0 && chans > 0) {
-				uint64_t elapsed_ns = now - start_ts;
-				uint64_t target_frames = util_mul_div64(elapsed_ns, rate, 1000000000ULL);
-				target_frames += rate / 10; 
-
-				while (m_audio_queue.size() >= (size_t)(chans * sizeof(float)) && m_total_audio_frames < target_frames) {
-					// Adaptive chunk size to avoid cutting frames
-					size_t current_chunk = std::min(m_audio_queue.size(), chunk_size);
-					current_chunk -= (current_chunk % (chans * sizeof(float)));
-					if (current_chunk == 0) break;
-
-					struct obs_source_audio audio = {};
-					audio.samples_per_sec = rate;
-					audio.speakers = (chans == 1) ? SPEAKERS_MONO : (chans == 6) ? SPEAKERS_5POINT1 : SPEAKERS_STEREO;
-					audio.format = AUDIO_FORMAT_FLOAT;
-					
-					std::vector<uint8_t> out_buf(m_audio_queue.begin(), m_audio_queue.begin() + current_chunk);
-					m_audio_queue.erase(m_audio_queue.begin(), m_audio_queue.begin() + current_chunk);
-					
-					uint32_t frames = (uint32_t)(current_chunk / sizeof(float) / chans);
-					audio.data[0] = out_buf.data();
-					audio.frames = frames;
-					audio.timestamp = start_ts + util_mul_div64(m_total_audio_frames, 1000000000ULL, rate);
-
-					m_total_audio_frames += frames;
-					obs_source_output_audio(m_source, &audio);
-				}
-			}
-		}
-	}
-	close(fd);
-#endif
-}
-
-void ObsMpvSource::handle_mpv_events() {
-	bool tracks_changed = false;
-	while (m_mpv) {
-		mpv_event *event = mpv_wait_event(m_mpv, 0);
-		if (event->event_id == MPV_EVENT_NONE) break;
-
-		if (event->event_id == MPV_EVENT_LOG_MESSAGE) {
-			auto msg = static_cast<mpv_event_log_message*>(event->data);
-			int obs_level = LOG_DEBUG;
-			if (msg->log_level <= MPV_LOG_LEVEL_ERROR) obs_level = LOG_ERROR;
-			else if (msg->log_level <= MPV_LOG_LEVEL_WARN) obs_level = LOG_WARNING;
-			else if (msg->log_level <= MPV_LOG_LEVEL_INFO) obs_level = LOG_INFO;
-			blog(obs_level, "[libmpv] %s: %s", msg->prefix, msg->text);
-		}
-
-		if (event->event_id == MPV_EVENT_VIDEO_RECONFIG) {
-			int64_t w, h;
-			mpv_get_property(m_mpv, "width", MPV_FORMAT_INT64, &w);
-			mpv_get_property(m_mpv, "height", MPV_FORMAT_INT64, &h);
-			m_width = (uint32_t)w; m_height = (uint32_t)h;
-		} else if (event->event_id == MPV_EVENT_AUDIO_RECONFIG) {
-			int64_t new_rate = 0, new_chans = 0;
-			mpv_get_property(m_mpv, "audio-params/samplerate", MPV_FORMAT_INT64, &new_rate);
-			mpv_get_property(m_mpv, "audio-params/channel-count", MPV_FORMAT_INT64, &new_chans);
-			
-			if (new_rate > 0 && new_chans > 0) {
-				if (m_sample_rate != (uint32_t)new_rate || m_channels != (int)new_chans) {
-					blog(LOG_INFO, "[obs-mpv] Audio reconfig during playback: %" PRId64 " Hz, %" PRId64 " channels", new_rate, new_chans);
-					
-					// Reset sync anchor to prevent drift
-					if (m_av_sync_started) {
-						uint64_t current_ts = m_audio_start_ts + util_mul_div64(m_total_audio_frames, 1000000000ULL, m_sample_rate);
-						m_audio_start_ts = current_ts;
-						m_total_audio_frames = 0;
-					}
-					
-					m_sample_rate = (uint32_t)new_rate;
-					m_channels = (int)new_chans;
-					m_flush_audio_buffer = true; // Clear old format data from queue
-				}
-			}
-		}
-		if (event->event_id == MPV_EVENT_FILE_LOADED) {
-			obs_log(LOG_INFO, "MPV: File Loaded");
-			m_is_loading = false;
-			tracks_changed = true;
-			m_total_audio_frames = 0;
-			m_audio_start_ts = 0;
-			m_av_sync_started = false;
-
-			int64_t new_rate = 0, new_chans = 0;
-			mpv_get_property(m_mpv, "audio-params/samplerate", MPV_FORMAT_INT64, &new_rate);
-			mpv_get_property(m_mpv, "audio-params/channel-count", MPV_FORMAT_INT64, &new_chans);
-			if (new_rate > 0) m_sample_rate = (uint32_t)new_rate;
-			if (new_chans > 0) m_channels = (int)new_chans;
-
-			if(m_current_index >= 0 && (size_t)m_current_index < m_playlist.size()) {
-				auto& item = m_playlist[m_current_index];
-				if (item.last_seek_pos > 0) {
-					seek(item.last_seek_pos);
-				}
-			}
-		}
-		if (event->event_id == MPV_EVENT_END_FILE) {
-			auto end_ev = static_cast<mpv_event_end_file*>(event->data);
-			obs_log(LOG_INFO, "MPV: End File (Reason: %d)", end_ev->reason);
-
-			if(m_current_index >= 0 && (size_t)m_current_index < m_playlist.size()) {
-				m_playlist[m_current_index].last_seek_pos = 0;
-			}
-
-			if (end_ev->reason == MPV_END_FILE_REASON_EOF) {
-				playlist_next();
-			}
-		}
+	const bool downmix = obs_data_get_bool(settings, "downmix_to_stereo");
+	if (downmix != m_downmix_to_stereo) {
+		m_downmix_to_stereo = downmix;
+		set_property("audio-channels", downmix ? "stereo" : OBS_CHANNEL_LAYOUTS);
 	}
 
-	if (tracks_changed) {
-		obs_data_t *s = obs_source_get_settings(m_source);
-		auto build_track_list = [&](const char *type) -> std::string {
-			std::string out;
-			auto tracks = get_tracks(type);
-			for (const auto &t : tracks) {
-				if (!out.empty()) out += "|";
-				out += std::to_string(t.id) + ":" + t.name + ":" + (t.selected ? "1" : "0");
-			}
-			return out;
-		};
-		obs_data_set_string(s, "track_list_audio", build_track_list("audio").c_str());
-		obs_data_set_string(s, "track_list_sub", build_track_list("sub").c_str());
-		obs_data_release(s);
+	const bool hwdec = obs_data_get_bool(settings, "hwdec");
+	if (hwdec != m_hwdec) {
+		m_hwdec = hwdec;
+		set_property("hwdec", hwdec ? "auto-copy-safe" : "no");
+	}
+
+	apply_sub_adjustments(settings);
+	apply_picture_size(settings);
+	apply_quality(settings);
+
+	const char *emergency_path = obs_data_get_string(settings, "emergency_image");
+	if (m_emergency_path != emergency_path) {
+		m_emergency_path = emergency_path;
+		prepare_emergency_picture(); // Now, so it does not delay the button
 	}
 }
 
-void ObsMpvSource::playlist_add(const std::string& path) {
-	playlist_add_multiple({path});
+void ObsMpvSource::apply_quality(obs_data_t *settings)
+{
+	const bool high = strcmp(obs_data_get_string(settings, "picture_quality"), "high") == 0;
+	set_property("sws-allow-zimg", high ? "yes" : "no");
+	set_property("sws-fast", high ? "no" : "yes");
+	set_property("sws-scaler", high ? "lanczos" : "bilinear");
 }
 
-void ObsMpvSource::playlist_add_multiple(const std::vector<std::string>& paths) {
-	obs_log(LOG_INFO, "Adding %zu files to playlist", paths.size());
-	mpv_handle *probe_mpv = mpv_create();
-	if (!probe_mpv) return;
+void ObsMpvSource::apply_picture_size(obs_data_t *settings)
+{
+	const std::string value = obs_data_get_string(settings, "picture_size");
+	const PictureSize mode = value == "file"   ? PictureSize::File
+				 : value == "fill" ? PictureSize::Fill
+						   : PictureSize::Fit;
+	m_picture_size = mode;
+	// At the size of the file there is nothing to letterbox, except for rounding
+	set_property("keepaspect", mode == PictureSize::File ? "no" : "yes");
+	set_property("panscan", mode == PictureSize::Fill ? 1.0 : 0.0);
+	if (m_mpv)
+		refresh_video_size();
+}
 
-	mpv_set_option_string(probe_mpv, "vo", "null");
-	mpv_set_option_string(probe_mpv, "ao", "null");
-	mpv_set_option_string(probe_mpv, "idle", "yes");
-	if (mpv_initialize(probe_mpv) < 0) {
-		mpv_terminate_destroy(probe_mpv);
-		return;
+void ObsMpvSource::apply_sub_adjustments(obs_data_t *settings)
+{
+	{
+		std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+		m_sub_delay = obs_data_get_double(settings, "sub_delay");
+		const PlaylistItem *item = item_at(m_current_index);
+		set_property("sub-delay", m_sub_delay + (item ? item->sub_delay : 0.0));
 	}
+	const double scale = obs_data_get_double(settings, "sub_scale");
+	if (scale > 0.0)
+		set_property("sub-scale", scale);
+	set_property("sub-pos", obs_data_get_double(settings, "sub_pos"));
+}
 
-	for (const auto& path : paths) {
-		FileMetadata meta = {0.0, 0.0, 0, {}, {}};
-		std::string v_info = "unknown";
-		std::string a_info = "unknown";
-		const char *cmd[] = {"loadfile", path.c_str(), nullptr};
-		mpv_command(probe_mpv, cmd);
-
-		while (true) {
-			mpv_event *event = mpv_wait_event(probe_mpv, 1.0);
-			if (event->event_id == MPV_EVENT_FILE_LOADED) {
-				mpv_get_property(probe_mpv, "duration", MPV_FORMAT_DOUBLE, &meta.duration);
-				mpv_get_property(probe_mpv, "container-fps", MPV_FORMAT_DOUBLE, &meta.fps);
-				mpv_get_property(probe_mpv, "audio-params/channel-count", MPV_FORMAT_INT64, &meta.channels);
-
-				char *vcodec = mpv_get_property_string(probe_mpv, "video-codec");
-				char *acodec = mpv_get_property_string(probe_mpv, "audio-codec");
-				int64_t w = 0, h = 0, sr = 0;
-				mpv_get_property(probe_mpv, "width", MPV_FORMAT_INT64, &w);
-				mpv_get_property(probe_mpv, "height", MPV_FORMAT_INT64, &h);
-				mpv_get_property(probe_mpv, "audio-params/samplerate", MPV_FORMAT_INT64, &sr);
-
-				if (vcodec) {
-					v_info = vcodec;
-					mpv_free(vcodec);
-				}
-				if (w > 0) v_info += " (" + std::to_string(w) + "x" + std::to_string(h) + ")";
-				
-				if (acodec) {
-					a_info = acodec;
-					mpv_free(acodec);
-				}
-				if (sr > 0) a_info += " (" + std::to_string(sr) + "Hz)";
-
-				mpv_node node;
-				if (mpv_get_property(probe_mpv, "track-list", MPV_FORMAT_NODE, &node) == 0) {
-					if (node.format == MPV_FORMAT_NODE_ARRAY) {
-						for (int i = 0; i < node.u.list->num; i++) {
-							mpv_node *tr = &node.u.list->values[i];
-							const char *t=nullptr, *l=nullptr; int64_t id=-1;
-							for (int j=0; j<tr->u.list->num; j++) {
-								const char *k = tr->u.list->keys[j]; mpv_node *v = &tr->u.list->values[j];
-								if (!strcmp(k, "type")) t=v->u.string;
-								else if (!strcmp(k, "id")) id=v->u.int64;
-								else if (!strcmp(k, "lang")) l=v->u.string;
-							}
-							if (t && !strcmp(t, "audio")) meta.audio_tracks.push_back({(int)id, l ? l : std::to_string(id), false});
-							if (t && !strcmp(t, "sub")) meta.sub_tracks.push_back({(int)id, l ? l : std::to_string(id), false});
-						}
-					}
-					mpv_free_node_contents(&node);
-				}
-				break;
-			}
-			if (event->event_id == MPV_EVENT_SHUTDOWN || event->event_id == MPV_EVENT_NONE || event->event_id == MPV_EVENT_END_FILE) {
-				if (event->event_id != MPV_EVENT_FILE_LOADED) break;
-			}
-		}
-
-		                PlaylistItem item;
-		                item.path = path;
-		                item.duration = meta.duration;
-		                                item.fps = meta.fps;
-		                                item.volume = 100.0;
-		                                item.audio_channels = (int)meta.channels;
-		                                item.audio_tracks = meta.audio_tracks;
-		                                item.video_info = v_info;
-		                                item.audio_info = a_info;
-		                                
-		                                if (!item.audio_tracks.empty()) {		                    item.audio_track = item.audio_tracks[0].id;
-		                } else {
-		                    item.audio_track = 1;
-		                }
-		
-		                item.sub_tracks = meta.sub_tracks;
-		                size_t last_slash = path.find_last_of("/\\");
-		                item.name = (last_slash == std::string::npos) ? path : path.substr(last_slash + 1);
-		                m_playlist.push_back(item);	}
-
-	    mpv_terminate_destroy(probe_mpv);
+void ObsMpvSource::set_sub_style(const SubStyle &style)
+{
+	{
+		std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+		m_sub_style = style;
 	}
-	
-	void ObsMpvSource::playlist_play_with_fade(int index, double fade_sec) {
-	    if (index >= 0 && (size_t)index < m_playlist.size()) {
-	        m_playlist[index].fade_in_enabled = true;
-	        m_playlist[index].fade_in = fade_sec;
-	        playlist_play(index);
-	    }
-	}
-	
-	void ObsMpvSource::playlist_restart_with_fade(double fade_sec) {
-	    if (m_current_index >= 0) {
-	        playlist_play_with_fade(m_current_index, fade_sec);
-	    }
-	}
-	
-	void ObsMpvSource::playlist_remove(int index) {	if (index >= 0 && (size_t)index < m_playlist.size()) {
-		m_playlist.erase(m_playlist.begin() + index);
-		if (index == m_current_index) {
-			stop();
-			m_current_index = -1;
-		} else if (index < m_current_index) {
-			m_current_index--;
-		}
-	}
+	set_property("sub-font", style.font.c_str());
+	set_property("sub-color", style.color.c_str());
+	set_property("sub-shadow-color", style.shadow_color.c_str());
+	set_property("sub-font-size", (double)style.font_size);
+	set_property("sub-shadow-offset", (double)style.shadow_offset);
+
+	obs_data_t *settings = obs_source_get_settings(m_source);
+	obs_data_set_string(settings, "sub_font", style.font.c_str());
+	obs_data_set_string(settings, "sub_color", style.color.c_str());
+	obs_data_set_string(settings, "sub_shadow_color", style.shadow_color.c_str());
+	obs_data_set_int(settings, "sub_font_size", style.font_size);
+	obs_data_set_int(settings, "sub_shadow_offset", style.shadow_offset);
+	obs_data_release(settings);
 }
 
-void ObsMpvSource::playlist_move(int from, int to) {
-	if (from >= 0 && (size_t)from < m_playlist.size() && to >= 0 && (size_t)to < m_playlist.size() && from != to) {
-		auto item = m_playlist[from];
-		m_playlist.erase(m_playlist.begin() + from);
-		m_playlist.insert(m_playlist.begin() + to, item);
-		if (m_current_index == from) {
-			m_current_index = to;
-		}
-	}
+ObsMpvSource::SubStyle ObsMpvSource::get_sub_style() const
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	return m_sub_style;
 }
 
-void ObsMpvSource::set_auto_obs_fps(bool enabled) { m_auto_obs_fps = enabled; }
-bool ObsMpvSource::get_auto_obs_fps() { return m_auto_obs_fps; }
+void ObsMpvSource::save_playlist(obs_data_t *settings)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
 
-void ObsMpvSource::playlist_play(int index) {
-	std::lock_guard<std::recursive_mutex> lock(m_render_mutex);
-	if (index >= 0 && (size_t)index < m_playlist.size()) {		m_flush_audio_buffer = true;
-		obs_log(LOG_INFO, "Playlist Play request: index %d", index);
-		m_is_loading = true;
-		m_current_index = index;
-		auto& item = m_playlist[index];
-
-		const char *cmd[] = {"loadfile", item.path.c_str(), nullptr};
-		mpv_command_async(m_mpv, 0, cmd);
-
-		if (m_auto_obs_fps && item.fps > 0) {
-			obs_video_info ovi;
-			if (obs_get_video_info(&ovi)) {
-				uint32_t num = (uint32_t)(item.fps * 100000.0 + 0.5);
-				uint32_t den = 100000;
-				if (std::abs(item.fps - 60.0) < 0.01) { num=60; den=1; }
-				else if (std::abs(item.fps - 30.0) < 0.01) { num=30; den=1; }
-				else if (std::abs(item.fps - 50.0) < 0.01) { num=50; den=1; }
-				else if (std::abs(item.fps - 25.0) < 0.01) { num=25; den=1; }
-				else if (std::abs(item.fps - 24.0) < 0.01) { num=24; den=1; }
-				else if (std::abs(item.fps - 59.94) < 0.01) { num=60000; den=1001; }
-				else if (std::abs(item.fps - 29.97) < 0.01) { num=30000; den=1001; }
-				else if (std::abs(item.fps - 23.976) < 0.01) { num=24000; den=1001; }
-
-				if (ovi.fps_num != num || ovi.fps_den != den) {
-					ovi.fps_num = num;
-					ovi.fps_den = den;
-					obs_log(LOG_INFO, "Auto-matching OBS FPS to %.2f (%u/%u)", item.fps, num, den);
-					obs_reset_video(&ovi);
-				}
-			}
-		}
-
-		mpv_set_property_string(m_mpv, "pause", "no");
-		set_volume(item.volume);
-
-		if (item.audio_track < 0) mpv_set_property_string(m_mpv, "aid", "no");
-		else mpv_set_property_string(m_mpv, "aid", std::to_string(item.audio_track).c_str());
-
-		if (item.sub_track < 0) mpv_set_property_string(m_mpv, "sid", "no");
-		else mpv_set_property_string(m_mpv, "sid", std::to_string(item.sub_track).c_str());
-
-		mpv_set_property_string(m_mpv, "loop-file", item.loop ? "inf" : "no");
-
-		std::string filters = "";
-		if (item.fade_in_enabled && item.fade_in > 0) {
-			filters += "lavfi=[afade=t=in:st=0:d="+ std::to_string(item.fade_in) + "]";
-		}
-		if (item.fade_out_enabled && item.fade_out > 0 && item.duration > item.fade_out) {
-			if (!filters.empty()) filters += ",";
-			double start_time = item.duration - item.fade_out;
-			filters += "lavfi=[afade=t=out:st="+ std::to_string(start_time) + ":d="+ std::to_string(item.fade_out) + "]";
-		}
-		if (!filters.empty()) mpv_set_property_string(m_mpv, "af", filters.c_str());
-		else mpv_set_property_string(m_mpv, "af", "");
-
-		if (!item.ext_sub_path.empty()) {
-			const char *sub_cmd[] = {"sub-add", item.ext_sub_path.c_str(), "select", nullptr};
-			mpv_command_async(m_mpv, 0, sub_cmd);
-		}
-	}
-}
-
-void ObsMpvSource::playlist_next() {
-	if (m_current_index >= 0 && (size_t)m_current_index < m_playlist.size()) {
-		if (m_playlist[m_current_index].loop) {
-			playlist_play(m_current_index);
-			return;
-		}
-	}
-	if ((size_t)(m_current_index + 1) < m_playlist.size()) {
-		playlist_play(m_current_index + 1);
-	} else {
-		m_current_index = -1;
-	}
-}
-
-ObsMpvSource::PlaylistItem* ObsMpvSource::playlist_get_item(int index) {
-	if (index >= 0 && (size_t)index < m_playlist.size()) return &m_playlist[index];
-	return nullptr;
-}
-
-int ObsMpvSource::playlist_count() { return (int)m_playlist.size(); }
-void ObsMpvSource::play() { mpv_set_property_string(m_mpv, "pause", "no"); }
-void ObsMpvSource::pause() { mpv_set_property_string(m_mpv, "pause", "yes"); }
-void ObsMpvSource::stop() { mpv_command_string(m_mpv, "stop"); }
-void ObsMpvSource::seek(double s) { mpv_set_property(m_mpv, "time-pos", MPV_FORMAT_DOUBLE, &s); }
-double ObsMpvSource::get_time_pos() { double v=0; mpv_get_property(m_mpv, "time-pos", MPV_FORMAT_DOUBLE, &v); return v; }
-double ObsMpvSource::get_duration() { double v=0; mpv_get_property(m_mpv, "duration", MPV_FORMAT_DOUBLE, &v); return v; }
-
-double ObsMpvSource::get_time_remaining() {
-    double d = get_duration();
-    double p = get_time_pos();
-    return (d > p) ? d - p : 0.0;
-}
-
-double ObsMpvSource::get_playlist_time_remaining() {
-    double current_rem = get_time_remaining();
-    double following = 0.0;
-    if (m_current_index >= 0) {
-        for (size_t i = m_current_index + 1; i < m_playlist.size(); i++) {
-            following += m_playlist[i].duration;
-        }
-    }
-    return current_rem + following;
-}
-
-int ObsMpvSource::get_current_index() { return m_current_index; }
-
-void ObsMpvSource::set_sub_style(const SubStyle& style) {
-    m_sub_style = style;
-    mpv_set_option_string(m_mpv, "sub-font", style.font.c_str());
-    mpv_set_option_string(m_mpv, "sub-color", style.color.c_str());
-    mpv_set_option_string(m_mpv, "sub-shadow-color", style.shadow_color.c_str());
-    mpv_set_option_string(m_mpv, "sub-font-size", std::to_string(style.font_size).c_str());
-    mpv_set_option_string(m_mpv, "sub-shadow-offset", std::to_string(style.shadow_offset).c_str());
-    
-    // Save to OBS settings
-    obs_data_t *settings = obs_source_get_settings(m_source);
-    obs_data_set_string(settings, "sub_font", style.font.c_str());
-    obs_data_set_string(settings, "sub_color", style.color.c_str());
-    obs_data_set_string(settings, "sub_shadow_color", style.shadow_color.c_str());
-    obs_data_set_int(settings, "sub_font_size", style.font_size);
-    obs_data_set_int(settings, "sub_shadow_offset", style.shadow_offset);
-    obs_data_release(settings);
-}
-
-ObsMpvSource::SubStyle ObsMpvSource::get_sub_style() const { return m_sub_style; }
-
-double ObsMpvSource::get_volume() { double v=100; mpv_get_property(m_mpv, "volume", MPV_FORMAT_DOUBLE, &v); return v; }
-void ObsMpvSource::set_volume(double vol) { mpv_set_property(m_mpv, "volume", MPV_FORMAT_DOUBLE, &vol); }
-
-bool ObsMpvSource::is_playing() {
-    int p=1;
-    mpv_get_property(m_mpv, "pause", MPV_FORMAT_FLAG, &p);
-    return p==0 && !is_idle();
-}
-
-bool ObsMpvSource::is_paused(){
-    int p=0;
-    mpv_get_property(m_mpv, "pause", MPV_FORMAT_FLAG, &p);
-    return p==1 && !is_idle();
-}
-
-bool ObsMpvSource::is_idle(){
-    int idle=0;
-    mpv_get_property(m_mpv, "idle-active", MPV_FORMAT_FLAG, &idle);
-    return idle==1;
-}
-
-std::vector<ObsMpvSource::MpvTrack> ObsMpvSource::get_tracks(const char *type) {	std::vector<MpvTrack> res;
-	mpv_node node;
-	if (mpv_get_property(m_mpv, "track-list", MPV_FORMAT_NODE, &node) == 0) {
-		if (node.format == MPV_FORMAT_NODE_ARRAY) {
-			for (int i = 0; i < node.u.list->num; i++) {
-				mpv_node *tr = &node.u.list->values[i];
-				const char *t=nullptr, *l=nullptr; int64_t id=-1; bool s=false;
-				for (int j=0; j<tr->u.list->num; j++) {
-					const char *k = tr->u.list->keys[j]; mpv_node *v = &tr->u.list->values[j];
-					if (!strcmp(k, "type")) t=v->u.string; else if (!strcmp(k, "id")) id=v->u.int64;
-					else if (!strcmp(k, "lang")) l=v->u.string; else if (!strcmp(k, "selected")) s=v->u.flag;
-				}
-				if (t && !strcmp(t, type)) res.push_back({(int)id, l ? l : std::to_string(id), s});
-			}
-		}
-		mpv_free_node_contents(&node);
-	}
-	return res;
-}
-
-void ObsMpvSource::obs_media_play_pause(void *d, bool p) { if (p) static_cast<ObsMpvSource*>(d)->pause(); else static_cast<ObsMpvSource*>(d)->play(); }
-void ObsMpvSource::obs_media_stop(void *d) { static_cast<ObsMpvSource*>(d)->stop(); }
-int64_t ObsMpvSource::obs_media_get_duration(void *d) { return (int64_t)(static_cast<ObsMpvSource*>(d)->get_duration()*1000); }
-int64_t ObsMpvSource::obs_media_get_time(void *d) { return (int64_t)(static_cast<ObsMpvSource*>(d)->get_time_pos()*1000); }
-void ObsMpvSource::obs_media_set_time(void *d, int64_t ms) { static_cast<ObsMpvSource*>(d)->seek(ms/1000.0); }
-enum obs_media_state ObsMpvSource::obs_media_get_state(void *d) {
-	auto s = static_cast<ObsMpvSource*>(d);
-	if (s->is_playing()) return OBS_MEDIA_STATE_PLAYING;
-	if (s->is_paused()) return OBS_MEDIA_STATE_PAUSED;
-	return OBS_MEDIA_STATE_STOPPED;
-}
-
-uint32_t ObsMpvSource::obs_get_width(void *d) { return static_cast<ObsMpvSource*>(d)->m_width; }
-uint32_t ObsMpvSource::obs_get_height(void *d) { return static_cast<ObsMpvSource*>(d)->m_height; }
-
-void ObsMpvSource::obs_save(void *data, obs_data_t *settings) {
-	static_cast<ObsMpvSource*>(data)->save_playlist(settings);
-}
-
-void ObsMpvSource::save_playlist(obs_data_t *settings) {
-	obs_data_set_bool(settings, "auto_obs_fps", m_auto_obs_fps);
-	obs_data_set_bool(settings, "restart_on_activate", m_restart_on_activate);
-	obs_data_set_bool(settings, "play_on_activate", m_play_on_activate);
-	obs_data_set_bool(settings, "pause_on_deactivate", m_pause_on_deactivate);
-	obs_data_array_t *array = obs_data_array_create();	for (const auto& item : m_playlist) {
+	obs_data_array_t *array = obs_data_array_create();
+	for (const auto &item : m_playlist) {
 		obs_data_t *obj = obs_data_create();
 		obs_data_set_string(obj, "path", item.path.c_str());
+		if (item.is_scene())
+			obs_data_set_string(obj, "scene_uuid", item.scene_uuid.c_str());
 		obs_data_set_string(obj, "name", item.name.c_str());
 		obs_data_set_double(obj, "duration", item.duration);
 		obs_data_set_double(obj, "volume", item.volume);
-		obs_data_set_bool(obj, "loop", item.loop);
+		obs_data_set_bool(obj, "loop", item.loop_count < 0 || item.loop_count > 1);
+		obs_data_set_int(obj, "loop_count", item.loop_count);
+		obs_data_set_int(obj, "type", (int)item.type);
+		obs_data_set_int(obj, "end_action", (int)item.end_action);
+		obs_data_set_double(obj, "still_seconds", item.still_seconds);
+		obs_data_set_bool(obj, "is_image", item.is_image);
 		obs_data_set_int(obj, "audio_track", item.audio_track);
 		obs_data_set_int(obj, "sub_track", item.sub_track);
+		obs_data_set_double(obj, "sub_delay", item.sub_delay);
 		obs_data_set_string(obj, "ext_sub_path", item.ext_sub_path.c_str());
 		obs_data_set_bool(obj, "fade_in_enabled", item.fade_in_enabled);
 		obs_data_set_double(obj, "fade_in", item.fade_in);
 		obs_data_set_bool(obj, "fade_out_enabled", item.fade_out_enabled);
 		obs_data_set_double(obj, "fade_out", item.fade_out);
+		obs_data_set_double(obj, "fps", item.fps);
+		obs_data_set_int(obj, "audio_channels", item.audio_channels);
 		obs_data_set_string(obj, "video_info", item.video_info.c_str());
 		obs_data_set_string(obj, "audio_info", item.audio_info.c_str());
 		obs_data_array_push_back(array, obj);
@@ -983,69 +651,2150 @@ void ObsMpvSource::save_playlist(obs_data_t *settings) {
 	obs_data_array_release(array);
 }
 
-void ObsMpvSource::load_playlist(obs_data_t *settings) {
+void ObsMpvSource::load_playlist(obs_data_t *settings)
+{
 	obs_data_array_t *array = obs_data_get_array(settings, "playlist");
-	if (!array) return;
+	if (!array)
+		return;
+
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
 	m_playlist.clear();
-	size_t count = obs_data_array_count(array);
+	const size_t count = obs_data_array_count(array);
 	for (size_t i = 0; i < count; i++) {
 		obs_data_t *obj = obs_data_array_item(array, i);
+		obs_data_set_default_double(obj, "volume", 100.0);
+		obs_data_set_default_int(obj, "audio_track", 1);
+		obs_data_set_default_int(obj, "sub_track", SUB_TRACK_NONE);
+		obs_data_set_default_double(obj, "still_seconds", 10.0);
+
 		PlaylistItem item;
+		item.uid = m_next_uid++;
 		item.path = obs_data_get_string(obj, "path");
+		item.scene_uuid = obs_data_get_string(obj, "scene_uuid");
 		item.name = obs_data_get_string(obj, "name");
 		item.duration = obs_data_get_double(obj, "duration");
 		item.volume = obs_data_get_double(obj, "volume");
-		item.loop = obs_data_get_bool(obj, "loop");
+		item.loop_count = (int)obs_data_get_int(obj, "loop_count");
+		item.type = (ItemType)std::clamp((int)obs_data_get_int(obj, "type"), 0, (int)ItemType::Film);
+		item.end_action =
+			(EndAction)std::clamp((int)obs_data_get_int(obj, "end_action"), 0, (int)EndAction::Hold);
+		item.still_seconds = obs_data_get_double(obj, "still_seconds");
+		item.is_image = obs_data_get_bool(obj, "is_image");
 		item.audio_track = (int)obs_data_get_int(obj, "audio_track");
 		item.sub_track = (int)obs_data_get_int(obj, "sub_track");
+		item.sub_delay = obs_data_get_double(obj, "sub_delay");
 		item.ext_sub_path = obs_data_get_string(obj, "ext_sub_path");
 		item.fade_in_enabled = obs_data_get_bool(obj, "fade_in_enabled");
 		item.fade_in = obs_data_get_double(obj, "fade_in");
 		item.fade_out_enabled = obs_data_get_bool(obj, "fade_out_enabled");
 		item.fade_out = obs_data_get_double(obj, "fade_out");
+		item.fps = obs_data_get_double(obj, "fps");
+		item.audio_channels = (int)obs_data_get_int(obj, "audio_channels");
 		item.video_info = obs_data_get_string(obj, "video_info");
 		item.audio_info = obs_data_get_string(obj, "audio_info");
 
-		mpv_handle *probe_mpv = mpv_create();
-		if (probe_mpv) {
-			mpv_set_option_string(probe_mpv, "vo", "null");
-			mpv_set_option_string(probe_mpv, "ao", "null");
-			mpv_initialize(probe_mpv);
-			const char *cmd[] = {"loadfile", item.path.c_str(), nullptr};
-			mpv_command(probe_mpv, cmd);
-			while (true) {
-				mpv_event *event = mpv_wait_event(probe_mpv, 0.5);
-				if (event->event_id == MPV_EVENT_FILE_LOADED) {
-					mpv_get_property(probe_mpv, "container-fps", MPV_FORMAT_DOUBLE, &item.fps);
-					int64_t ch = 0;
-					mpv_get_property(probe_mpv, "audio-params/channel-count", MPV_FORMAT_INT64, &ch);
-					item.audio_channels = (int)ch;
-					mpv_node node;
-					if (mpv_get_property(probe_mpv, "track-list", MPV_FORMAT_NODE, &node) == 0) {
-						if (node.format == MPV_FORMAT_NODE_ARRAY) {
-							for (int k = 0; k < node.u.list->num; k++) {
-								mpv_node *tr = &node.u.list->values[k];
-								const char *t=nullptr, *l=nullptr; int64_t tid=-1;
-								for (int j=0; j<tr->u.list->num; j++) {
-									const char *key = tr->u.list->keys[j]; mpv_node *v = &tr->u.list->values[j];
-									if (!strcmp(key, "type")) t=v->u.string;
-									else if (!strcmp(key, "id")) tid=v->u.int64;
-									else if (!strcmp(key, "lang")) l=v->u.string;
-								}
-								if (t && !strcmp(t, "audio")) item.audio_tracks.push_back({(int)tid, l ? l : std::to_string(tid), false});
-								if (t && !strcmp(t, "sub")) item.sub_tracks.push_back({(int)tid, l ? l : std::to_string(tid), false});
-							}
-						}
-						mpv_free_node_contents(&node);
-					}
-					break;
-				}
-				if (event->event_id == MPV_EVENT_NONE || event->event_id == MPV_EVENT_SHUTDOWN) break;
-			}
-			mpv_terminate_destroy(probe_mpv);
+		// Playlists saved by 0.2.x: "fps" was not stored, a loop could be saved
+		// without a count, and an external subtitle did not change sub_track
+		if (!obs_data_has_user_value(obj, "fps")) {
+			if (obs_data_get_bool(obj, "loop") && item.loop_count == 0)
+				item.loop_count = -1;
+			if (!item.ext_sub_path.empty() && item.sub_track == SUB_TRACK_NONE)
+				item.sub_track = SUB_TRACK_EXTERNAL;
 		}
+
 		m_playlist.push_back(item);
+		if (!item.is_scene())
+			queue_probe(item);
 		obs_data_release(obj);
 	}
 	obs_data_array_release(array);
+	m_revision++;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Transport                                                                 */
+
+void ObsMpvSource::on_activate()
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (m_ignore_activation.exchange(false) || m_emergency || m_play_state == PlayState::Scene)
+		return;
+	if (m_restart_on_activate)
+		playlist_play(0);
+	else if (m_play_on_activate && m_play_state != PlayState::Ended)
+		play(); // After the end only the operator decides what comes next
+}
+
+void ObsMpvSource::on_deactivate()
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (m_pause_on_deactivate)
+		pause();
+}
+
+void ObsMpvSource::on_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *, bool pressed)
+{
+	if (!pressed)
+		return;
+	auto self = static_cast<ObsMpvSource *>(data);
+	if (id == self->m_hotkey_play)
+		self->play();
+	else if (id == self->m_hotkey_pause)
+		self->pause();
+	else if (id == self->m_hotkey_stop)
+		self->stop();
+	else if (id == self->m_hotkey_next)
+		self->go();
+	else if (id == self->m_hotkey_prev)
+		self->playlist_previous();
+	else if (id == self->m_hotkey_emergency)
+		self->set_emergency(!self->is_emergency());
+	else if (id == self->m_hotkey_toggle)
+		self->toggle_pause();
+	else if (id == self->m_hotkey_cue_up)
+		self->move_cue(-1);
+	else if (id == self->m_hotkey_cue_down)
+		self->move_cue(1);
+	else if (id == self->m_hotkey_restart)
+		self->seek(0.0);
+	else if (id == self->m_hotkey_volume_up)
+		self->change_volume(5.0);
+	else if (id == self->m_hotkey_volume_down)
+		self->change_volume(-5.0);
+}
+
+void ObsMpvSource::change_volume(double step)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (const PlaylistItem *item = item_at(m_current_index)) {
+		item_set_volume(m_current_index, std::clamp(item->volume + step, 0.0, 100.0));
+		m_revision++;
+	}
+}
+
+void ObsMpvSource::toggle_pause()
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (m_play_state == PlayState::Opening && !m_emergency)
+		m_pause_wanted = !m_pause_wanted;
+	else if (is_playing())
+		pause();
+	else if (is_paused())
+		play();
+}
+
+bool ObsMpvSource::go(double fade_in_override)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	const uint64_t now = os_gettime_ns();
+	const int next = get_next_index();
+	if (next < 0 || (m_go_time && now - m_go_time < NS_PER_SEC))
+		return false;
+
+	const PlaylistItem *item = item_at(m_current_index);
+	const bool film_running = item && m_play_state == PlayState::Loaded && !m_eof &&
+				  item->shown_type() == ItemType::Film && get_time_remaining() > 60.0;
+	if (film_running && now >= m_go_confirm_until) {
+		m_go_confirm_until = now + 3 * NS_PER_SEC;
+		return false;
+	}
+	m_go_confirm_until = 0;
+	m_go_time = now;
+	playlist_play(next, fade_in_override, true);
+	return true;
+}
+
+bool ObsMpvSource::is_go_unconfirmed() const
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	return os_gettime_ns() < m_go_confirm_until;
+}
+
+void ObsMpvSource::move_cue(int step)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	const int next = get_next_index();
+	playlist_cue(next < 0 ? (int)m_playlist.size() - 1 : next + step); // Ignores indexes out of range
+}
+
+void ObsMpvSource::play()
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (m_emergency) {
+		m_emergency_resume = m_play_state != PlayState::Scene;
+		set_emergency(false);
+	} else if (m_play_state == PlayState::Scene) {
+		return; // There is nothing to resume
+	} else if (m_play_state == PlayState::Stopped)
+		playlist_play(std::max(m_current_index, 0));
+	else if (m_play_state == PlayState::Ended)
+		playlist_play(std::max(get_next_index(), 0));
+	else if (m_play_state == PlayState::Opening)
+		m_pause_wanted = false;
+	else {
+		set_property("pause", "no");
+		m_paused = false; // Do not wait for mpv to report it
+	}
+}
+
+void ObsMpvSource::pause()
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (is_idle() || m_emergency || m_play_state == PlayState::Scene)
+		return;
+	if (m_play_state == PlayState::Opening) {
+		m_pause_wanted = true; // The options of the file would undo it, see handle_file_loaded()
+		return;
+	}
+	set_property("pause", "yes");
+	m_paused = true; // Do not wait for mpv to report it
+}
+
+void ObsMpvSource::stop()
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	m_load_id++;
+	m_load_entry = -1;
+	m_load_started = false;
+	m_play_state = PlayState::Stopped;
+	m_eof = false;
+	m_time_pos = 0.0;
+	m_duration = 0.0;
+	m_audio_discard = true;
+	m_audio_flush = true;
+	m_emergency = false;
+	m_take_pending = false;
+	m_scene_deadline = 0;
+	m_revision++;
+
+	if (m_mpv) {
+		const char *cmd[] = {"stop", nullptr};
+		mpv_command_async(m_mpv, REPLY_NONE, cmd);
+	}
+
+	set_target_size(0, 0);
+	std::lock_guard<std::mutex> output_lock(m_output_mutex);
+	m_output_covered = false;
+	m_output_generation++; // Drops a frame the render thread may be working on
+	obs_source_output_video(m_source, nullptr);
+}
+
+void ObsMpvSource::seek(double seconds)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (!m_mpv || is_idle())
+		return;
+	if (m_play_state == PlayState::Ended) {
+		m_play_state = PlayState::Loaded;
+		m_revision++;
+	}
+	m_eof = false;
+	m_audio_discard = true; // Until MPV_EVENT_SEEK
+	const std::string target = format_number(std::max(seconds, 0.0));
+	const char *cmd[] = {"seek", target.c_str(), "absolute+exact", nullptr};
+	mpv_command_async(m_mpv, REPLY_SEEK, cmd);
+}
+
+double ObsMpvSource::get_time_pos() const
+{
+	return m_time_pos;
+}
+
+double ObsMpvSource::get_duration() const
+{
+	return m_duration;
+}
+
+double ObsMpvSource::get_time_remaining() const
+{
+	return std::max(m_duration - m_time_pos, 0.0);
+}
+
+double ObsMpvSource::get_playlist_time_remaining() const
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	double total = get_time_remaining();
+	const int next = get_next_index();
+	if (next >= 0) {
+		for (size_t i = (size_t)next; i < m_playlist.size(); i++)
+			total += m_playlist[i].duration;
+	}
+	return total;
+}
+
+bool ObsMpvSource::is_idle() const
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	return m_play_state == PlayState::Stopped;
+}
+
+bool ObsMpvSource::is_playing() const
+{
+	const enum obs_media_state state = get_state();
+	return state == OBS_MEDIA_STATE_PLAYING || state == OBS_MEDIA_STATE_OPENING;
+}
+
+bool ObsMpvSource::is_paused() const
+{
+	return get_state() == OBS_MEDIA_STATE_PAUSED;
+}
+
+enum obs_media_state ObsMpvSource::get_state() const
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	switch (m_play_state) {
+	case PlayState::Opening:
+		return OBS_MEDIA_STATE_OPENING;
+	case PlayState::Loaded:
+		// mpv pauses by itself at the end of a file, which is not a user pause
+		return m_paused && !m_eof ? OBS_MEDIA_STATE_PAUSED : OBS_MEDIA_STATE_PLAYING;
+	case PlayState::Scene:
+		return m_emergency ? OBS_MEDIA_STATE_PAUSED : OBS_MEDIA_STATE_PLAYING;
+	case PlayState::Ended:
+		return OBS_MEDIA_STATE_ENDED;
+	default:
+		return OBS_MEDIA_STATE_STOPPED;
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* Playlist                                                                  */
+
+ObsMpvSource::PlaylistItem *ObsMpvSource::item_at(int index)
+{
+	return index >= 0 && (size_t)index < m_playlist.size() ? &m_playlist[(size_t)index] : nullptr;
+}
+
+bool ObsMpvSource::is_active_item(int index) const
+{
+	return index == m_current_index && m_play_state != PlayState::Stopped;
+}
+
+int ObsMpvSource::playlist_count() const
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	return (int)m_playlist.size();
+}
+
+int ObsMpvSource::get_current_index() const
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	return m_current_index;
+}
+
+std::vector<ObsMpvSource::PlaylistItem> ObsMpvSource::playlist_snapshot() const
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	return m_playlist;
+}
+
+bool ObsMpvSource::playlist_get_item(int index, PlaylistItem &out) const
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (index < 0 || (size_t)index >= m_playlist.size())
+		return false;
+	out = m_playlist[(size_t)index];
+	return true;
+}
+
+void ObsMpvSource::playlist_add_multiple(const std::vector<std::string> &paths)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	for (const auto &path : paths) {
+		PlaylistItem item;
+		item.uid = m_next_uid++;
+		item.path = path;
+		item.name = file_name(path);
+		m_playlist.push_back(item);
+		queue_probe(item);
+	}
+	m_revision++;
+}
+
+void ObsMpvSource::playlist_add_scene(const std::string &name, const std::string &uuid)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	PlaylistItem item;
+	item.uid = m_next_uid++;
+	item.name = name;
+	item.scene_uuid = uuid;
+	m_playlist.push_back(item);
+	m_revision++;
+}
+
+bool ObsMpvSource::is_scene_item() const
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	return m_play_state == PlayState::Scene;
+}
+
+void ObsMpvSource::play_scene_item(const PlaylistItem &item)
+{
+	// The last picture stays for the transition to the scene
+	if (m_play_state == PlayState::Opening) {
+		const char *cmd[] = {"stop", nullptr};
+		mpv_command_async(m_mpv, REPLY_NONE, cmd);
+	}
+	set_property("pause", "yes");
+	m_load_entry = -1;
+	m_play_state = PlayState::Scene;
+	m_duration = 0.0;
+	m_audio_flush = true;
+	m_take_pending = false;
+	if (item.shown_end_action() == EndAction::Continue) {
+		m_scene_deadline = os_gettime_ns() + (uint64_t)(std::max(item.still_seconds, 0.1) * 1e9);
+		mpv_wakeup(m_mpv);
+	}
+	switch_program(item.scene_uuid);
+}
+
+// Switches the OBS program to a scene; empty = the scene that contains this source
+void ObsMpvSource::switch_program(const std::string &scene_uuid)
+{
+	struct Task {
+		obs_weak_source_t *source;
+		std::string scene_uuid;
+	};
+	auto task = new Task{obs_source_get_weak_source(m_source), scene_uuid};
+	obs_queue_task(
+		OBS_TASK_UI,
+		[](void *param) {
+			std::unique_ptr<Task> task(static_cast<Task *>(param));
+			obs_source_t *source = obs_weak_source_get_source(task->source);
+			obs_weak_source_release(task->source);
+			auto self = source ? static_cast<ObsMpvSource *>(obs_obj_get_data(source)) : nullptr;
+			if (!self) {
+				obs_source_release(source);
+				return;
+			}
+
+			struct Search {
+				obs_source_t *source;
+				bool found;
+			};
+			auto contains_source = [source](obs_source_t *scene) {
+				Search search = {source, false};
+				if (scene)
+					obs_source_enum_full_tree(
+						scene,
+						[](obs_source_t *, obs_source_t *child, void *data) {
+							auto search = static_cast<Search *>(data);
+							search->found = search->found || child == search->source;
+						},
+						&search);
+				return search.found;
+			};
+
+			obs_source_t *program = obs_frontend_get_current_scene();
+			const bool at_home = contains_source(program);
+			if (at_home)
+				self->m_home_scene = obs_source_get_uuid(program);
+
+			obs_source_t *target = nullptr;
+			if (!task->scene_uuid.empty()) {
+				target = obs_get_source_by_uuid(task->scene_uuid.c_str());
+			} else if (!at_home) {
+				target = obs_get_source_by_uuid(self->m_home_scene.c_str());
+				if (!contains_source(target)) {
+					obs_source_release(target);
+					target = nullptr;
+					struct obs_frontend_source_list scenes = {};
+					obs_frontend_get_scenes(&scenes);
+					for (size_t i = 0; i < scenes.sources.num && !target; i++) {
+						if (contains_source(scenes.sources.array[i]))
+							target = obs_source_get_ref(scenes.sources.array[i]);
+					}
+					obs_frontend_source_list_free(&scenes);
+				}
+			}
+
+			if (target && target != program) {
+				if (!obs_source_active(source) && contains_source(target))
+					self->m_ignore_activation = true;
+				obs_frontend_set_current_scene(target);
+			} else if (!target && !(at_home && task->scene_uuid.empty())) {
+				obs_log(LOG_WARNING, "The scene to switch to does not exist");
+			}
+			obs_source_release(target);
+			obs_source_release(program);
+			obs_source_release(source);
+		},
+		task, false);
+}
+
+void ObsMpvSource::playlist_remove(int index)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (!item_at(index))
+		return;
+	m_playlist.erase(m_playlist.begin() + index);
+	if (index == m_current_index) {
+		// Continue with the item that followed, not from the beginning
+		if (!is_cued() && item_at(index))
+			m_cued_uid = m_playlist[(size_t)index].uid;
+		m_current_index = -1;
+		stop();
+	} else if (index < m_current_index) {
+		m_current_index--;
+	}
+	m_revision++;
+}
+
+void ObsMpvSource::playlist_move(int from, int to)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (!item_at(from) || !item_at(to) || from == to)
+		return;
+
+	const PlaylistItem item = m_playlist[(size_t)from];
+	m_playlist.erase(m_playlist.begin() + from);
+	m_playlist.insert(m_playlist.begin() + to, item);
+
+	if (m_current_index == from)
+		m_current_index = to;
+	else if (from < m_current_index && to >= m_current_index)
+		m_current_index--;
+	else if (from > m_current_index && to <= m_current_index)
+		m_current_index++;
+	m_revision++;
+}
+
+void ObsMpvSource::playlist_play(int index, double fade_in_override, bool take)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	const PlaylistItem *item = item_at(index);
+	if (!item || !m_mpv)
+		return;
+
+	obs_log(LOG_INFO, "Playing playlist item %d", index);
+
+	// Coming from a scene always means going back to the video
+	m_take_pending = m_take_pending || take || m_play_state == PlayState::Scene;
+	m_scene_deadline = 0;
+	if (item->is_scene()) {
+		const bool covered = m_emergency.exchange(false);
+		m_load_id++;
+		m_load_started = false;
+		m_current_index = index;
+		m_cued_uid = 0;
+		m_eof = false;
+		m_time_pos = 0.0;
+		m_audio_discard = true;
+		m_revision++;
+		play_scene_item(*item);
+		if (covered) {
+			std::lock_guard<std::mutex> output_lock(m_output_mutex);
+			m_output_covered = false;
+			m_output_generation++;
+		}
+		return;
+	}
+
+	NamedArgs options;
+	options.emplace_back("pause", "no");
+	options.emplace_back("aid", item->audio_track < 0    ? "no"
+				    : item->audio_track == 0 ? "auto"
+							     : std::to_string(item->audio_track));
+	options.emplace_back("sid", item->sub_track > 0 ? std::to_string(item->sub_track) : "no");
+	options.emplace_back("sub-delay", format_number(m_sub_delay + item->sub_delay));
+	options.emplace_back("loop-file", item->loop_count < 0   ? "inf"
+					  : item->loop_count > 1 ? std::to_string(item->loop_count - 1)
+								 : "no");
+
+	// Ignored by mpv unless the file is an image
+	options.emplace_back("image-display-duration", item->end_action == EndAction::Continue && item->loop_count >= 0
+							       ? format_number(std::max(item->still_seconds, 0.1))
+							       : "inf");
+
+	const double fade_in = fade_in_override > 0.0 ? fade_in_override : item->fade_in_enabled ? item->fade_in : 0.0;
+	std::string filters;
+	if (fade_in > 0.0)
+		filters = "lavfi=[afade=t=in:st=0:d=" + format_number(fade_in) + "]";
+	if (item->fade_out_enabled && item->fade_out > 0.0 && item->duration > item->fade_out) {
+		if (!filters.empty())
+			filters += ",";
+		filters += "lavfi=[afade=t=out:st=" + format_number(item->duration - item->fade_out) +
+			   ":d=" + format_number(item->fade_out) + "]";
+	}
+	options.emplace_back("af", filters);
+
+	m_load_id++;
+	m_load_entry = -1;
+	m_load_started = false;
+	m_pause_wanted = false;
+	m_current_index = index;
+	m_cued_uid = 0;
+	if (m_emergency) {
+		// The still stays until the first frame of the file
+		m_emergency = false;
+		std::lock_guard<std::mutex> output_lock(m_output_mutex);
+		m_output_covered = false;
+		m_output_generation++;
+	}
+	m_play_state = PlayState::Opening;
+	m_eof = false;
+	m_time_pos = 0.0;
+	m_duration = item->duration;
+	m_audio_discard = true; // Until the new file starts
+	m_revision++;
+
+	set_property("volume", item->volume);
+	set_property("pause", "no");
+	run_loadfile(item->path, options,
+		     [this](mpv_node *command) { return mpv_command_node_async(m_mpv, m_load_id, command); });
+}
+
+void ObsMpvSource::playlist_restart_with_fade(double fade_sec)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	playlist_play(m_current_index, fade_sec);
+}
+
+void ObsMpvSource::playlist_next(double fade_in_override)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	playlist_play(get_next_index(), fade_in_override); // Does nothing on the last item
+}
+
+int ObsMpvSource::get_next_index() const
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	for (size_t i = 0; m_cued_uid && i < m_playlist.size(); i++) {
+		if (m_playlist[i].uid == m_cued_uid)
+			return (int)i;
+	}
+	const int next = m_play_state == PlayState::Stopped ? std::max(m_current_index, 0) : m_current_index + 1;
+	return (size_t)next < m_playlist.size() ? next : -1;
+}
+
+void ObsMpvSource::playlist_cue(int index)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (const PlaylistItem *item = item_at(index)) {
+		m_cued_uid = item->uid;
+		m_revision++;
+	}
+}
+
+bool ObsMpvSource::is_cued() const
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	return std::any_of(m_playlist.begin(), m_playlist.end(),
+			   [this](const PlaylistItem &item) { return item.uid == m_cued_uid; });
+}
+
+ObsMpvSource::ItemType ObsMpvSource::PlaylistItem::shown_type() const
+{
+	constexpr double FILM_SECONDS = 10 * 60;
+	if (is_scene())
+		return ItemType::Scene;
+	if (type != ItemType::Auto)
+		return type;
+	return is_image ? ItemType::Still : duration >= FILM_SECONDS ? ItemType::Film : ItemType::Clip;
+}
+
+ObsMpvSource::EndAction ObsMpvSource::PlaylistItem::shown_end_action() const
+{
+	if (is_scene())
+		return end_action == EndAction::Continue ? EndAction::Continue : EndAction::Hold;
+	if (loop_count < 0)
+		return EndAction::Loop;
+	if (end_action != EndAction::Auto)
+		return end_action;
+	return is_image ? EndAction::Hold : EndAction::Continue;
+}
+
+void ObsMpvSource::item_set_type(int index, ItemType type)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (PlaylistItem *item = item_at(index)) {
+		item->type = type;
+		m_revision++;
+	}
+}
+
+void ObsMpvSource::item_set_end_action(int index, EndAction action)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	PlaylistItem *item = item_at(index);
+	if (!item)
+		return;
+	if (action != EndAction::Loop)
+		item->end_action = action;
+	if (action == EndAction::Loop || item->loop_count < 0)
+		item_set_loop_count(index, action == EndAction::Loop ? -1 : 1);
+	item_set_still_seconds(index, item->still_seconds);
+}
+
+void ObsMpvSource::item_set_still_seconds(int index, double seconds)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (PlaylistItem *item = item_at(index)) {
+		item->still_seconds = seconds;
+		if (is_active_item(index))
+			set_property("image-display-duration",
+				     item->end_action == EndAction::Continue && item->loop_count >= 0
+					     ? format_number(std::max(seconds, 0.1)).c_str()
+					     : "inf");
+		if (index == m_current_index && m_play_state == PlayState::Scene) {
+			m_scene_deadline = item->shown_end_action() == EndAction::Continue
+						   ? os_gettime_ns() + (uint64_t)(std::max(seconds, 0.1) * 1e9)
+						   : 0;
+			mpv_wakeup(m_mpv);
+		}
+		m_revision++;
+	}
+}
+
+void ObsMpvSource::playlist_previous()
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	playlist_play(m_current_index - 1); // Does nothing on the first item
+}
+
+void ObsMpvSource::item_set_volume(int index, double volume)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (PlaylistItem *item = item_at(index)) {
+		item->volume = volume;
+		if (is_active_item(index))
+			set_property("volume", volume);
+	}
+}
+
+void ObsMpvSource::item_set_audio_track(int index, int track)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (PlaylistItem *item = item_at(index)) {
+		item->audio_track = track;
+		if (is_active_item(index))
+			set_property("aid", track < 0 ? "no" : std::to_string(track).c_str());
+	}
+}
+
+void ObsMpvSource::apply_external_sub(const std::string &path)
+{
+	// "cached" selects the track if the same file was already added
+	const char *cmd[] = {"sub-add", path.c_str(), "cached", nullptr};
+	if (m_mpv)
+		mpv_command_async(m_mpv, REPLY_NONE, cmd);
+}
+
+void ObsMpvSource::apply_sub_track(const PlaylistItem &item)
+{
+	if (item.sub_track == SUB_TRACK_EXTERNAL && !item.ext_sub_path.empty())
+		apply_external_sub(item.ext_sub_path);
+	else
+		set_property("sid", item.sub_track > 0 ? std::to_string(item.sub_track).c_str() : "no");
+}
+
+void ObsMpvSource::item_set_sub_track(int index, int track)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (PlaylistItem *item = item_at(index)) {
+		item->sub_track = track;
+		// While opening, handle_file_loaded() applies it
+		if (is_active_item(index) && m_play_state != PlayState::Opening)
+			apply_sub_track(*item);
+	}
+}
+
+void ObsMpvSource::item_set_sub_delay(int index, double seconds)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (PlaylistItem *item = item_at(index)) {
+		item->sub_delay = seconds;
+		if (is_active_item(index) && m_play_state != PlayState::Opening)
+			set_property("sub-delay", m_sub_delay + seconds);
+	}
+}
+
+void ObsMpvSource::item_set_external_sub(int index, const std::string &path)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (PlaylistItem *item = item_at(index)) {
+		item->ext_sub_path = path;
+		item_set_sub_track(index, SUB_TRACK_EXTERNAL);
+		m_revision++;
+	}
+}
+
+void ObsMpvSource::item_set_loop_count(int index, int count)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (PlaylistItem *item = item_at(index)) {
+		item->loop_count = count;
+		if (is_active_item(index))
+			set_property("loop-file", count < 0   ? "inf"
+						  : count > 1 ? std::to_string(count - 1).c_str()
+							      : "no");
+		m_revision++;
+	}
+}
+
+void ObsMpvSource::item_set_fade_in(int index, bool enabled, double seconds)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (PlaylistItem *item = item_at(index)) {
+		item->fade_in_enabled = enabled;
+		item->fade_in = seconds;
+	}
+}
+
+void ObsMpvSource::item_set_fade_out(int index, bool enabled, double seconds)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (PlaylistItem *item = item_at(index)) {
+		item->fade_out_enabled = enabled;
+		item->fade_out = seconds;
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* mpv events                                                                */
+
+void ObsMpvSource::event_thread_func()
+{
+	os_set_thread_name("obs-mpv: events");
+
+	uint64_t end_deadline = 0;
+	while (!m_stopping) {
+		bool scene_timer;
+		{
+			std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+			if (m_scene_deadline && !m_emergency && os_gettime_ns() >= m_scene_deadline) {
+				m_scene_deadline = 0;
+				playlist_play(get_next_index());
+			}
+			scene_timer = m_scene_deadline != 0;
+		}
+		const mpv_event *event = mpv_wait_event(m_mpv, end_deadline ? 0.01 : scene_timer ? 0.05 : -1.0);
+		if (event->event_id == MPV_EVENT_SHUTDOWN)
+			break;
+		if (event->event_id != MPV_EVENT_NONE)
+			handle_event(event);
+
+		// mpv is done with the file, but the end of its audio may still be queued
+		bool ended;
+		{
+			std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+			ended = m_eof && m_play_state == PlayState::Loaded;
+		}
+		if (!ended) {
+			end_deadline = 0;
+			continue;
+		}
+		const uint64_t now = os_gettime_ns();
+		if (!end_deadline) {
+			end_deadline = now + 5 * NS_PER_SEC;
+			m_audio_drained = false;
+		} else if (m_audio_drained || now >= end_deadline) {
+			end_deadline = 0;
+			advance_after_end();
+		}
+	}
+}
+
+void ObsMpvSource::advance_after_end()
+{
+	{
+		std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+		if (!m_eof || m_play_state != PlayState::Loaded)
+			return; // The user did something else in the meantime
+		const PlaylistItem *item = item_at(m_current_index);
+		if (m_emergency)
+			return;
+		const PlaylistItem *next = item_at(get_next_index());
+		// Do not take over the program while something else is shown on purpose
+		const bool allowed = next && (!next->is_scene() || is_in_program());
+		if (item && item->shown_end_action() != EndAction::Hold && allowed) {
+			playlist_play(get_next_index());
+			return;
+		}
+		m_play_state = PlayState::Ended;
+		m_revision++;
+	}
+	obs_source_media_ended(m_source);
+}
+
+void ObsMpvSource::handle_event(const mpv_event *event)
+{
+	switch (event->event_id) {
+	case MPV_EVENT_LOG_MESSAGE: {
+		auto msg = static_cast<const mpv_event_log_message *>(event->data);
+		const int level = msg->log_level <= MPV_LOG_LEVEL_ERROR  ? LOG_ERROR
+				  : msg->log_level <= MPV_LOG_LEVEL_WARN ? LOG_WARNING
+									 : LOG_INFO;
+		std::string text = msg->text;
+		text.erase(text.find_last_not_of(" \r\n") + 1);
+		if (!text.empty())
+			obs_log(level, "[libmpv] %s: %s", msg->prefix, text.c_str());
+		break;
+	}
+
+	case MPV_EVENT_COMMAND_REPLY: {
+		if (event->reply_userdata == REPLY_SEEK) {
+			if (event->error < 0)
+				m_audio_discard = false; // There will be no MPV_EVENT_SEEK
+			break;
+		}
+		if (event->reply_userdata == REPLY_NONE) {
+			if (event->error < 0)
+				obs_log(LOG_WARNING, "mpv command failed: %s", mpv_error_string(event->error));
+			break;
+		}
+		std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+		if (event->reply_userdata != m_load_id)
+			break;
+		auto reply = static_cast<const mpv_event_command *>(event->data);
+		m_load_entry = event->error >= 0 ? map_int(reply->result, "playlist_entry_id", -1) : -1;
+		if (event->error < 0) {
+			obs_log(LOG_ERROR, "Failed to load file: %s", mpv_error_string(event->error));
+			m_play_state = PlayState::Stopped;
+			m_revision++;
+		}
+		break;
+	}
+
+	case MPV_EVENT_START_FILE: {
+		auto start = static_cast<const mpv_event_start_file *>(event->data);
+		std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+		if (start->playlist_entry_id != m_load_entry)
+			break;
+		m_load_started = true;
+		m_eof = false;
+		set_target_size(0, 0);
+		m_hdr_checked = false;
+		m_hdr_deadline = 0;
+		{
+			std::lock_guard<std::mutex> render_lock(m_render_mutex);
+			m_render_hold = true;
+		}
+		m_paced_by_video = true; // Until the tracks are known
+		m_video_started = false;
+		m_audio_flush = true;
+		m_audio_discard = false;
+		break;
+	}
+
+	case MPV_EVENT_FILE_LOADED:
+		handle_file_loaded();
+		break;
+
+	case MPV_EVENT_END_FILE: {
+		auto end = static_cast<const mpv_event_end_file *>(event->data);
+		if (end->reason != MPV_END_FILE_REASON_ERROR && end->reason != MPV_END_FILE_REASON_EOF)
+			break;
+		{
+			std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+			if (!m_load_started || end->playlist_entry_id != m_load_entry)
+				break;
+			if (end->reason == MPV_END_FILE_REASON_ERROR)
+				obs_log(LOG_WARNING, "Skipping file that cannot be played: %s",
+					mpv_error_string(end->error));
+			// Unplayable file: continue with the rest of the playlist
+			const int next = get_next_index();
+			const PlaylistItem *item = item_at(next);
+			if (item && (!item->is_scene() || m_take_pending || is_in_program())) {
+				playlist_play(next);
+				break;
+			}
+			m_play_state = PlayState::Stopped;
+			m_revision++;
+		}
+		obs_source_media_ended(m_source);
+		break;
+	}
+
+	case MPV_EVENT_SEEK:
+		// Also sent when a file loops; only seeks requested by us make audio obsolete
+		if (m_audio_discard && !is_idle()) {
+			std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+			if (m_load_started) {
+				m_video_started = false;
+				m_audio_flush = true;
+				m_audio_discard = false;
+			}
+		}
+		break;
+
+	case MPV_EVENT_VIDEO_RECONFIG:
+		refresh_hdr(false);
+		refresh_video_size();
+		break;
+
+	case MPV_EVENT_PLAYBACK_RESTART: {
+		m_video_started = true;
+		{
+			// Playback starts at this moment. The next frames are late, because mpv
+			// writes a second of sound first.
+			double position = 0.0;
+			if (!m_paused && mpv_get_property(m_mpv, "time-pos", MPV_FORMAT_DOUBLE, &position) >= 0) {
+				const uint64_t now = os_gettime_ns();
+				std::lock_guard<std::mutex> av_lock(m_av_mutex);
+				m_av_start.time = now;
+				m_av_start.audio = (int64_t)(position * 1e9);
+				m_av_start.video =
+					(int64_t)now - m_av_start.audio + (int64_t)(obs_get_frame_interval_ns() / 2);
+				m_av_start.flushes = m_audio_flushes;
+			}
+		}
+		refresh_hdr(true);
+		refresh_video_size();
+		// The first picture is ready, so the transition does not show the old one
+		std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+		if (m_load_started && m_take_pending) {
+			m_take_pending = false;
+			if (!is_in_program())
+				switch_program("");
+		}
+		break;
+	}
+
+	case MPV_EVENT_PROPERTY_CHANGE: {
+		auto prop = static_cast<const mpv_event_property *>(event->data);
+		const bool has_double = prop->format == MPV_FORMAT_DOUBLE;
+		const bool flag = prop->format == MPV_FORMAT_FLAG && *static_cast<int *>(prop->data);
+		std::unique_lock<std::recursive_mutex> lock(m_state_mutex);
+		if (strcmp(prop->name, "pause") == 0) {
+			m_paused = flag;
+		} else if (strcmp(prop->name, "track-list") == 0) {
+			lock.unlock();
+			refresh_tracks();
+		} else if (strcmp(prop->name, "dwidth") == 0 || strcmp(prop->name, "dheight") == 0) {
+			lock.unlock();
+			refresh_video_size();
+		} else if (m_load_started) { // Ignore values of a file that is being replaced
+			if (strcmp(prop->name, "time-pos") == 0) {
+				if (has_double) {
+					const double position = *static_cast<double *>(prop->data);
+					m_time_pos = std::max(position, 0.0);
+					lock.unlock();
+					measure_av(position);
+					if (m_hdr_deadline)
+						refresh_hdr(false);
+				}
+			} else if (strcmp(prop->name, "duration") == 0) {
+				if (has_double)
+					m_duration = *static_cast<double *>(prop->data);
+			} else if (strcmp(prop->name, "eof-reached") == 0) {
+				m_eof = flag;
+			}
+		}
+		break;
+	}
+
+	default:
+		break;
+	}
+}
+
+// mpv reports a frame before it is due and OBS shows it with its next own frame.
+// The delay was measured at the output of OBS with 24 to 60 fps on both sides.
+int64_t ObsMpvSource::display_delay() const
+{
+	return (int64_t)(std::min(m_frame_interval, 0.042) * 0.75e9) + (int64_t)(obs_get_frame_interval_ns() / 2);
+}
+
+void ObsMpvSource::measure_av(double position)
+{
+	const uint32_t rate = m_audio_rate;
+	if (m_paused || !m_video_started || !m_paced_by_video || !rate)
+		return;
+
+	AvSample sample;
+	sample.time = os_gettime_ns();
+	sample.video = (int64_t)sample.time - (int64_t)(position * 1e9);
+	const double interval = position - m_last_position;
+	if (interval > 0.004 && interval < 0.1)
+		m_frame_interval = interval;
+	m_last_position = position;
+	sample.video += display_delay();
+	sample.flushes = m_audio_flushes;
+	// The end of what mpv has written to the pipe
+	double written = 0.0;
+	if (mpv_get_property(m_mpv, "audio-pts", MPV_FORMAT_DOUBLE, &written) < 0)
+		return;
+	sample.audio = (int64_t)(written * 1e9) - (int64_t)util_mul_div64(m_audio_received, NS_PER_SEC, rate);
+
+	std::lock_guard<std::mutex> lock(m_av_mutex);
+	m_av = sample;
+}
+
+void ObsMpvSource::handle_file_loaded()
+{
+	refresh_tracks();
+	refresh_video_size();
+	double duration = 0.0;
+	mpv_get_property(m_mpv, "duration", MPV_FORMAT_DOUBLE, &duration);
+
+	{
+		std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+		PlaylistItem *item = item_at(m_current_index);
+		if (!m_load_started || !item)
+			return;
+		m_play_state = PlayState::Loaded;
+		m_duration = duration;
+		m_revision++;
+		if (item->sub_track == SUB_TRACK_EXTERNAL)
+			apply_sub_track(*item);
+		if (m_auto_obs_fps)
+			match_obs_fps(item->fps);
+		set_property("sub-delay", m_sub_delay + item->sub_delay); // Could have changed while opening
+		if (m_emergency || m_pause_wanted)
+			set_property("pause", "yes");
+	}
+	obs_source_media_started(m_source);
+}
+
+void ObsMpvSource::refresh_tracks()
+{
+	std::string ext_sub_path;
+	uint64_t load_id;
+	{
+		std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+		const PlaylistItem *item = item_at(m_current_index);
+		if (!m_load_started || !item)
+			return;
+		ext_sub_path = item->ext_sub_path;
+		load_id = m_load_id;
+	}
+
+	FileMetadata meta;
+	read_tracks(m_mpv, ext_sub_path, meta);
+	if (meta.audio_tracks.empty() && meta.video_info.empty())
+		return; // Between files
+
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	PlaylistItem *item = item_at(m_current_index);
+	if (load_id != m_load_id || !item)
+		return;
+	m_paced_by_video = meta.has_moving_video;
+	item->audio_tracks = meta.audio_tracks;
+	item->sub_tracks = meta.sub_tracks;
+	item->is_image = meta.is_image;
+	if (meta.fps > 0.0)
+		item->fps = meta.fps;
+	m_revision++;
+}
+
+// The software renderer of mpv does not convert HDR, it would look grey. The
+// kind of picture is known only after the first frame has been decoded.
+void ObsMpvSource::refresh_hdr(bool started)
+{
+	{
+		std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+		if (!m_load_started)
+			return;
+	}
+	auto gamma_of = [this](const char *property) {
+		char *value = mpv_get_property_string(m_mpv, property);
+		const std::string gamma = value ? value : "";
+		mpv_free(value);
+		return gamma;
+	};
+	const std::string gamma = gamma_of("video-params/gamma");
+	if (!gamma.empty() && !m_hdr_checked) {
+		m_hdr_checked = true;
+		if ((gamma == "pq" || gamma == "hlg") && insert_hdr_filter(gamma))
+			m_hdr_deadline = os_gettime_ns() + 2 * NS_PER_SEC;
+	}
+	const std::string shown = gamma_of("video-out-params/gamma");
+	const bool converted = !shown.empty() && shown != "pq" && shown != "hlg";
+	// Another event follows when the filter works. A wrong picture is better than none.
+	if (converted || (started && !m_hdr_deadline) || (m_hdr_deadline && os_gettime_ns() > m_hdr_deadline)) {
+		m_hdr_deadline = 0;
+		show_picture();
+	}
+}
+
+bool ObsMpvSource::insert_hdr_filter(const std::string &gamma)
+{
+	auto number = [this](const char *property) {
+		double value = 0.0;
+		mpv_get_property(m_mpv, property, MPV_FORMAT_DOUBLE, &value);
+		return value;
+	};
+	double brightest = number("video-params/max-cll");
+	if (brightest <= 0.0)
+		brightest = number("video-params/max-luma");
+	if (brightest >= 10000.0) // The limit of PQ, mpv reports it for files that do not say
+		brightest = 0.0;
+	const int peak = hdr_lut::table_peak(brightest);
+	const std::string table = hdr_lut::table_path(gamma == "hlg", peak);
+	if (table.empty()) {
+		obs_log(LOG_WARNING, "Could not write the HDR conversion table, HDR will look grey");
+		return false;
+	}
+
+	// Fewer pixels to convert: nothing larger than the OBS canvas is needed
+	std::string width, height;
+	struct obs_video_info ovi;
+	if (m_picture_size != PictureSize::File && obs_get_video_info(&ovi)) {
+		const double wide = ovi.base_width / std::max(number("dwidth"), 1.0);
+		const double high = ovi.base_height / std::max(number("dheight"), 1.0);
+		const double scale = m_picture_size == PictureSize::Fill ? std::max(wide, high) : std::min(wide, high);
+		if (scale < 1.0) {
+			width = std::to_string(std::max(std::lround(number("video-params/w") * scale / 2.0), 1L) * 2);
+			height = std::to_string(std::max(std::lround(number("video-params/h") * scale / 2.0), 1L) * 2);
+		}
+	}
+
+	struct Filter {
+		const char *name;
+		NamedArgs params;
+	};
+	std::vector<Filter> filters;
+	if (!width.empty())
+		filters.push_back({"lavfi-scale", {{"w", width}, {"h", height}, {"flags", "bicubic"}}});
+	filters.push_back({"lut3d", {{"file", table}}});
+	filters.push_back({"format", {{"gamma", "bt.1886"}, {"primaries", "bt.709"}}});
+
+	// As nodes, because no character of the path is special there
+	const size_t count = filters.size();
+	std::vector<std::vector<char *>> param_keys(count);
+	std::vector<std::vector<mpv_node>> param_values(count), entries(count);
+	std::vector<mpv_node_list> param_lists(count), entry_lists(count);
+	std::vector<mpv_node> nodes(count);
+	char name_key[] = "name", params_key[] = "params";
+	char *entry_keys[] = {name_key, params_key};
+	auto string_node = [](const char *text) {
+		mpv_node node = {};
+		node.format = MPV_FORMAT_STRING;
+		node.u.string = const_cast<char *>(text);
+		return node;
+	};
+	for (size_t i = 0; i < count; i++) {
+		for (const auto &param : filters[i].params) {
+			param_keys[i].push_back(const_cast<char *>(param.first));
+			param_values[i].push_back(string_node(param.second.c_str()));
+		}
+		param_lists[i] = {(int)param_values[i].size(), param_values[i].data(), param_keys[i].data()};
+		mpv_node params = {};
+		params.format = MPV_FORMAT_NODE_MAP;
+		params.u.list = &param_lists[i];
+		entries[i] = {string_node(filters[i].name), params};
+		entry_lists[i] = {2, entries[i].data(), entry_keys};
+		nodes[i].format = MPV_FORMAT_NODE_MAP;
+		nodes[i].u.list = &entry_lists[i];
+	}
+	mpv_node_list list = {(int)count, nodes.data(), nullptr};
+	mpv_node chain = {};
+	chain.format = MPV_FORMAT_NODE_ARRAY;
+	chain.u.list = &list;
+
+	// Undone by mpv when the file ends
+	const int error = mpv_set_property(m_mpv, "file-local-options/vf", MPV_FORMAT_NODE, &chain);
+	if (error < 0) {
+		obs_log(LOG_WARNING, "Could not convert HDR: %s", mpv_error_string(error));
+		return false;
+	}
+	obs_log(LOG_INFO, "Converting HDR (%s, %d cd/m2) to SDR", gamma.c_str(), peak);
+	return true;
+}
+
+void ObsMpvSource::show_picture()
+{
+	{
+		std::lock_guard<std::mutex> lock(m_render_mutex);
+		if (!m_render_hold)
+			return;
+		m_render_hold = false;
+		m_render_force = true;
+	}
+	m_render_cond.notify_one();
+}
+
+void ObsMpvSource::refresh_video_size()
+{
+	{
+		std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+		if (!m_load_started)
+			return;
+	}
+	// Display size, i.e. with the pixel aspect ratio and rotation applied
+	int64_t width = 0, height = 0;
+	if (mpv_get_property(m_mpv, "dwidth", MPV_FORMAT_INT64, &width) < 0 ||
+	    mpv_get_property(m_mpv, "dheight", MPV_FORMAT_INT64, &height) < 0)
+		return;
+	struct obs_video_info ovi;
+	if (m_picture_size != PictureSize::File && obs_get_video_info(&ovi)) {
+		width = ovi.base_width;
+		height = ovi.base_height;
+	}
+	width &= ~1LL;
+	height &= ~1LL;
+	if (width >= 2 && height >= 2)
+		set_target_size((uint32_t)width, (uint32_t)height);
+}
+
+void ObsMpvSource::match_obs_fps(double fps)
+{
+	// Still images and broken headers report nonsense
+	if (fps < 10.0 || fps > 240.0)
+		return;
+
+	struct obs_video_info ovi;
+	if (!obs_get_video_info(&ovi))
+		return;
+
+	uint32_t num = (uint32_t)std::lround(fps * 1000.0), den = 1000;
+	const double whole = std::round(fps);
+	if (std::abs(fps - whole) < 0.005) {
+		num = (uint32_t)whole;
+		den = 1;
+	} else if (std::abs(fps - std::ceil(fps) * 1000.0 / 1001.0) < 0.005) {
+		num = (uint32_t)std::ceil(fps) * 1000;
+		den = 1001;
+	}
+	if ((uint64_t)ovi.fps_num * den == (uint64_t)num * ovi.fps_den) {
+		m_fps_change_blocked = false;
+		return;
+	}
+
+	struct Task {
+		obs_weak_source_t *source;
+		uint32_t num, den;
+	};
+	auto task = new Task{obs_source_get_weak_source(m_source), num, den};
+	obs_queue_task(
+		OBS_TASK_UI,
+		[](void *param) {
+			std::unique_ptr<Task> task(static_cast<Task *>(param));
+			struct obs_video_info info;
+			int result = OBS_VIDEO_FAIL;
+			if (obs_get_video_info(&info)) {
+				info.fps_num = task->num;
+				info.fps_den = task->den;
+				result = obs_reset_video(&info);
+			}
+			if (result == OBS_VIDEO_SUCCESS)
+				obs_log(LOG_INFO, "Changed OBS FPS to %u/%u", task->num, task->den);
+			else
+				obs_log(LOG_WARNING, "OBS refused to change FPS to %u/%u%s", task->num, task->den,
+					result == OBS_VIDEO_CURRENTLY_ACTIVE ? " because an output is active" : "");
+
+			obs_source_t *source = obs_weak_source_get_source(task->source);
+			if (source) {
+				auto self = static_cast<ObsMpvSource *>(obs_obj_get_data(source));
+				if (self)
+					self->m_fps_change_blocked = result != OBS_VIDEO_SUCCESS;
+				obs_source_release(source);
+			}
+			obs_weak_source_release(task->source);
+		},
+		task, false);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Video                                                                     */
+
+void ObsMpvSource::on_mpv_render_update(void *ctx)
+{
+	auto self = static_cast<ObsMpvSource *>(ctx);
+	{
+		std::lock_guard<std::mutex> lock(self->m_render_mutex);
+		self->m_render_update = true;
+	}
+	self->m_render_cond.notify_one();
+}
+
+void ObsMpvSource::set_target_size(uint32_t width, uint32_t height)
+{
+	{
+		std::lock_guard<std::mutex> lock(m_render_mutex);
+		m_target_width = width;
+		m_target_height = height;
+	}
+	m_render_cond.notify_one();
+}
+
+void ObsMpvSource::render_thread_func()
+{
+	os_set_thread_name("obs-mpv: render");
+
+	std::vector<uint8_t> storage;
+	uint32_t rendered_width = 0, rendered_height = 0;
+	bool frame_pending = false;
+
+	while (true) {
+		uint32_t width, height;
+		bool update, hold;
+		{
+			std::unique_lock<std::mutex> lock(m_render_mutex);
+			m_render_cond.wait(lock, [&] {
+				const bool resized = m_target_width != rendered_width ||
+						     m_target_height != rendered_height;
+				return m_render_stop || m_render_update || m_render_force ||
+				       (m_target_width && (frame_pending || resized));
+			});
+			if (m_render_stop)
+				return;
+			update = m_render_update;
+			m_render_update = false;
+			if (m_render_force)
+				rendered_width = rendered_height = 0;
+			m_render_force = false;
+			hold = m_render_hold;
+			width = m_target_width;
+			height = m_target_height;
+		}
+
+		if (update && (mpv_render_context_update(m_render_ctx) & MPV_RENDER_UPDATE_FRAME))
+			frame_pending = true;
+		if (!width) {
+			rendered_width = rendered_height = 0;
+			continue;
+		}
+		if (!frame_pending && width == rendered_width && height == rendered_height)
+			continue;
+
+		uint64_t generation;
+		{
+			std::lock_guard<std::mutex> lock(m_output_mutex);
+			generation = m_output_generation;
+		}
+
+		// 64-byte alignment avoids slow paths in the mpv software renderer
+		size_t stride = ((size_t)width * 4 + 63) & ~(size_t)63;
+		storage.resize(stride * height + 64);
+		uint8_t *pixels = storage.data() + (64 - (uintptr_t)storage.data() % 64) % 64;
+
+		// The bars have to cover the sources below. Transparency of a file is
+		// kept only when it is shown at its own size.
+		const bool opaque = m_picture_size != PictureSize::File;
+		int size[] = {(int)width, (int)height};
+		mpv_render_param params[] = {
+			{MPV_RENDER_PARAM_SW_SIZE, size},
+			{MPV_RENDER_PARAM_SW_FORMAT, const_cast<char *>(opaque ? "bgr0" : "rgba")},
+			{MPV_RENDER_PARAM_SW_STRIDE, &stride},
+			{MPV_RENDER_PARAM_SW_POINTER, pixels},
+			{MPV_RENDER_PARAM_INVALID, nullptr},
+		};
+
+		// Blocks until the frame is due, which is why this needs its own thread
+		const int error = mpv_render_context_render(m_render_ctx, params);
+		frame_pending = false;
+		rendered_width = width;
+		rendered_height = height;
+		if (error < 0 || hold)
+			continue;
+
+		struct obs_source_frame frame = {};
+		frame.data[0] = pixels;
+		frame.linesize[0] = (uint32_t)stride;
+		frame.width = width;
+		frame.height = height;
+		frame.format = opaque ? VIDEO_FORMAT_BGRX : VIDEO_FORMAT_RGBA;
+		frame.timestamp = os_gettime_ns();
+
+		std::lock_guard<std::mutex> lock(m_output_mutex);
+		if (generation == m_output_generation && !m_output_covered) {
+			m_width = width;
+			m_height = height;
+			obs_source_output_video(m_source, &frame);
+		}
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* Emergency still                                                           */
+
+void ObsMpvSource::set_emergency(bool on)
+{
+	std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+	if (on == m_emergency)
+		return;
+
+	if (on) {
+		prepare_emergency_picture();
+		m_emergency_from_scene = m_play_state == PlayState::Scene;
+		m_emergency_resume = is_playing() && !m_emergency_from_scene;
+		m_emergency = true;
+		if (!is_idle())
+			set_property("pause", "yes");
+
+		struct obs_source_frame frame = {};
+		frame.data[0] = m_emergency_pixels.data();
+		frame.linesize[0] = m_emergency_width * 4;
+		frame.width = m_emergency_width;
+		frame.height = m_emergency_height;
+		frame.format = VIDEO_FORMAT_BGRX;
+		frame.timestamp = os_gettime_ns();
+
+		std::lock_guard<std::mutex> output_lock(m_output_mutex);
+		m_output_covered = true;
+		m_output_generation++;
+		m_width = frame.width;
+		m_height = frame.height;
+		obs_source_output_video(m_source, &frame);
+		if (!is_in_program())
+			switch_program("");
+	} else {
+		m_emergency = false;
+		const PlaylistItem *item = item_at(m_current_index);
+		if (m_emergency_from_scene && item && item->is_scene())
+			switch_program(item->scene_uuid); // The still stays for the transition
+		else
+			uncover_output();
+		if (m_emergency_resume)
+			set_property("pause", "no");
+	}
+	obs_log(LOG_INFO, "Emergency still %s", on ? "on" : "off");
+	m_revision++;
+}
+
+void ObsMpvSource::uncover_output()
+{
+	{
+		std::lock_guard<std::mutex> output_lock(m_output_mutex);
+		m_output_covered = false;
+		m_output_generation++;
+		if (is_idle())
+			obs_source_output_video(m_source, nullptr);
+	}
+	{
+		std::lock_guard<std::mutex> lock(m_render_mutex);
+		m_render_force = true;
+	}
+	m_render_cond.notify_one();
+}
+
+// Scales the picture into a black frame of the size of the canvas
+void ObsMpvSource::prepare_emergency_picture()
+{
+	uint32_t width = 1920, height = 1080;
+	struct obs_video_info ovi;
+	if (obs_get_video_info(&ovi)) {
+		width = ovi.base_width;
+		height = ovi.base_height;
+	}
+	const std::string key = std::to_string(width) + "x" + std::to_string(height) + ":" + m_emergency_path;
+	if (key == m_emergency_loaded)
+		return;
+
+	m_emergency_loaded = key;
+	m_emergency_width = width;
+	m_emergency_height = height;
+	m_emergency_pixels.assign((size_t)width * height * 4, 0);
+	if (m_emergency_path.empty())
+		return;
+
+	enum gs_color_format format = GS_UNKNOWN;
+	uint32_t source_width = 0, source_height = 0;
+	uint8_t *source = gs_create_texture_file_data(m_emergency_path.c_str(), &format, &source_width, &source_height);
+	const bool swap = format == GS_RGBA;
+	if (!source || !source_width || !source_height || (!swap && format != GS_BGRA && format != GS_BGRX)) {
+		obs_log(LOG_WARNING, "Could not read the emergency still, using black");
+		bfree(source);
+		return;
+	}
+
+	const double scale = std::min((double)width / source_width, (double)height / source_height);
+	const uint32_t fit_width = std::clamp((uint32_t)std::lround(source_width * scale), 1u, width);
+	const uint32_t fit_height = std::clamp((uint32_t)std::lround(source_height * scale), 1u, height);
+	const uint32_t left = (width - fit_width) / 2, top = (height - fit_height) / 2;
+	// Averages the area a pixel covers; an enlarged picture is interpolated
+	const double step = 1.0 / scale, reach = std::max(step, 1.0);
+
+	struct Span {
+		uint32_t first;
+		std::vector<float> weights;
+	};
+	auto make_spans = [&](uint32_t count, uint32_t limit) {
+		std::vector<Span> spans(count);
+		for (uint32_t i = 0; i < count; i++) {
+			const double center = (i + 0.5) * step - 0.5;
+			const int64_t from = std::max<int64_t>((int64_t)std::ceil(center - reach), 0);
+			const int64_t to = std::min<int64_t>((int64_t)std::floor(center + reach), (int64_t)limit - 1);
+			spans[i].first = (uint32_t)std::min<int64_t>(from, (int64_t)limit - 1);
+			float sum = 0.0f;
+			for (int64_t p = spans[i].first; p <= std::max<int64_t>(to, spans[i].first); p++) {
+				const float weight = (float)std::max(1.0 - std::abs((double)p - center) / reach, 1e-6);
+				spans[i].weights.push_back(weight);
+				sum += weight;
+			}
+			for (float &weight : spans[i].weights)
+				weight /= sum;
+		}
+		return spans;
+	};
+	const std::vector<Span> columns = make_spans(fit_width, source_width);
+	const std::vector<Span> rows = make_spans(fit_height, source_height);
+
+	std::vector<float> line((size_t)source_width * 3);
+	for (uint32_t y = 0; y < fit_height; y++) {
+		std::fill(line.begin(), line.end(), 0.0f);
+		for (size_t k = 0; k < rows[y].weights.size(); k++) {
+			const uint8_t *in = source + ((size_t)rows[y].first + k) * source_width * 4;
+			const float weight = rows[y].weights[k];
+			for (size_t x = 0; x < source_width; x++) {
+				// Transparent parts become black
+				const float w = format == GS_BGRX ? weight : weight * (float)in[x * 4 + 3] / 255.0f;
+				for (size_t c = 0; c < 3; c++)
+					line[x * 3 + c] += w * (float)in[x * 4 + c];
+			}
+		}
+		uint8_t *out = m_emergency_pixels.data() + (((size_t)top + y) * width + left) * 4;
+		for (uint32_t x = 0; x < fit_width; x++) {
+			float sum[3] = {};
+			for (size_t k = 0; k < columns[x].weights.size(); k++) {
+				for (size_t c = 0; c < 3; c++)
+					sum[c] += columns[x].weights[k] * line[(columns[x].first + k) * 3 + c];
+			}
+			for (size_t c = 0; c < 3; c++)
+				out[x * 4 + c] = (uint8_t)std::clamp(sum[swap ? 2 - c : c] + 0.5f, 0.0f, 255.0f);
+		}
+	}
+	bfree(source);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Audio                                                                     */
+
+#ifdef _WIN32
+
+bool ObsMpvSource::open_audio_pipe()
+{
+	char path[128];
+	snprintf(path, sizeof(path), "\\\\.\\pipe\\obs_mpv_audio_%lu_%p", GetCurrentProcessId(), (void *)this);
+	m_pipe_path = path;
+	for (void *&pipe : m_pipes) {
+		pipe = CreateNamedPipeA(path, PIPE_ACCESS_INBOUND,
+					PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+					2, 65536, 65536, 0, nullptr);
+		if (pipe == INVALID_HANDLE_VALUE) {
+			obs_log(LOG_ERROR, "CreateNamedPipe failed: %lu", GetLastError());
+			pipe = nullptr;
+			close_audio_pipe();
+			return false;
+		}
+		ConnectNamedPipe(pipe, nullptr); // Start listening
+	}
+	return true;
+}
+
+void ObsMpvSource::close_audio_pipe()
+{
+	for (void *&pipe : m_pipes) {
+		if (pipe) {
+			DisconnectNamedPipe(pipe);
+			CloseHandle(pipe);
+			pipe = nullptr;
+		}
+	}
+}
+
+#else
+
+bool ObsMpvSource::open_audio_pipe()
+{
+	char path[128];
+	snprintf(path, sizeof(path), "/tmp/obs_mpv_audio_%ld_%p", (long)getpid(), (void *)this);
+	m_pipe_path = path;
+	unlink(path); // Left over from a crash
+	if (mkfifo(path, 0600) != 0) {
+		obs_log(LOG_ERROR, "mkfifo failed: %s", strerror(errno));
+		return false;
+	}
+	m_pipe_fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (m_pipe_fd < 0) {
+		obs_log(LOG_ERROR, "Opening the audio pipe failed: %s", strerror(errno));
+		unlink(path);
+		return false;
+	}
+	return true;
+}
+
+void ObsMpvSource::close_audio_pipe()
+{
+	if (m_pipe_fd >= 0) {
+		close(m_pipe_fd);
+		m_pipe_fd = -1;
+		unlink(m_pipe_path.c_str());
+	}
+}
+
+#endif
+
+void ObsMpvSource::audio_thread_func()
+{
+	os_set_thread_name("obs-mpv: audio");
+
+	// Audio is handed to OBS slightly ahead of time
+	constexpr uint64_t LEAD_NS = 100 * NS_PER_MS;
+	// mpv writes to this output as fast as it can unless video paces it, so files
+	// without video are paced by not reading. With video the limit must be well
+	// above the burst mpv writes at the start: blocking mpv would stall the video.
+	constexpr uint64_t MAX_QUEUE_NS = 300 * NS_PER_MS;
+	constexpr uint64_t MAX_QUEUE_VIDEO_NS = 3 * NS_PER_SEC;
+
+	PcmStream stream;
+	std::vector<uint8_t> buffer(16384);
+	std::vector<uint8_t> queue;
+	size_t queue_pos = 0;
+	uint64_t next_ts = 0; // OBS timestamp of the first queued sample, 0 = not anchored
+
+	// Video follows the system clock and catches up after a stall of the disk or the
+	// CPU, while audio continues later than before. Without a correction these offsets
+	// add up during a film.
+	constexpr int64_t TOLERANCE_NS = 8 * (int64_t)NS_PER_MS;
+	constexpr int64_t JUMP_NS = 90 * (int64_t)NS_PER_MS; // OBS ignores timestamp changes below 70 ms
+	constexpr size_t SLEW_DIVISOR = 200;                 // 0.5 %, not audible
+	constexpr int64_t FIRST_SKIP_NS = 30 * (int64_t)NS_PER_MS;
+	constexpr size_t WINDOW = 24, FIRST_WINDOW = 8; // Video frames
+	uint64_t content_frames = 0;                    // Taken from the queue since the last flush
+	std::vector<int64_t> video_clocks, audio_starts;
+	int64_t audio_start = 0; // Lowest of audio_starts
+	bool has_audio_start = false;
+	bool checked = false;           // The start was compared with the first frames
+	uint64_t start_sample_time = 0; // Last used value of m_av_start.time
+	uint64_t last_sample_time = 0;
+	int slew = 0;           // 1 = audio is late and plays faster, -1 = the opposite
+	size_t slew_frames = 0; // Left to correct, video can end before the sound
+	size_t drop_frames = 0;
+	bool started = false;    // The start of the sound was aligned with the picture
+	uint64_t wait_since = 0; // Start of the wait for that
+	std::vector<float> resampled;
+
+	auto audio_clock = [&]() -> int64_t {
+		return (int64_t)next_ts - (int64_t)util_mul_div64(content_frames, NS_PER_SEC, stream.rate);
+	};
+
+	auto reset_clock = [&] {
+		video_clocks.clear();
+		audio_starts.clear();
+		slew = 0;
+		drop_frames = 0;
+		content_frames = 0;
+		has_audio_start = false;
+		checked = false;
+		started = false;
+		wait_since = 0;
+		m_audio_received = 0;
+		m_audio_flushes++;
+	};
+
+	auto output = [&](size_t frames) {
+		const uint8_t *data = queue.data() + queue_pos;
+		size_t used = frames;
+		if (slew && frames > 2 * SLEW_DIVISOR) {
+			// Plays slightly more or less of the file than the time it takes
+			frames -= frames / SLEW_DIVISOR + 1; // Interpolation needs one more
+			used = slew > 0 ? frames + frames / SLEW_DIVISOR : frames - frames / SLEW_DIVISOR;
+			const float *in = reinterpret_cast<const float *>(data);
+			resampled.resize(frames * stream.channels);
+			for (size_t i = 0; i < frames; i++) {
+				const double position = (double)(i * used) / (double)frames;
+				const size_t first = (size_t)position;
+				const float mix = (float)(position - (double)first);
+				for (size_t c = 0; c < stream.channels; c++) {
+					const float a = in[first * stream.channels + c];
+					const float b = in[(first + 1) * stream.channels + c];
+					resampled[i * stream.channels + c] = a + (b - a) * mix;
+				}
+			}
+			data = reinterpret_cast<const uint8_t *>(resampled.data());
+			slew_frames -= std::min(slew_frames, frames / SLEW_DIVISOR);
+			if (!slew_frames)
+				slew = 0;
+		}
+
+		const enum speaker_layout speakers = get_speaker_layout(stream.channels);
+		if (speakers != SPEAKERS_UNKNOWN) {
+			struct obs_source_audio audio = {};
+			audio.data[0] = data;
+			audio.frames = (uint32_t)frames;
+			audio.speakers = speakers;
+			audio.format = AUDIO_FORMAT_FLOAT;
+			audio.samples_per_sec = stream.rate;
+			audio.timestamp = next_ts;
+			obs_source_output_audio(m_source, &audio);
+		}
+		queue_pos += used * stream.channels * sizeof(float);
+		content_frames += used;
+		next_ts += util_mul_div64(frames, NS_PER_SEC, stream.rate);
+	};
+
+	auto queued_frames = [&]() -> size_t {
+		return stream.channels ? (queue.size() - queue_pos) / (stream.channels * sizeof(float)) : 0;
+	};
+
+	auto clear_queue = [&] {
+		queue.clear();
+		queue_pos = 0;
+	};
+
+	// Skips a part of the file, now or as soon as mpv delivers it
+	auto drop = [&] {
+		const size_t frames = std::min(drop_frames, queued_frames());
+		queue_pos += frames * stream.channels * sizeof(float);
+		content_frames += frames;
+		drop_frames -= frames;
+	};
+
+	auto ns_to_frames = [&](int64_t ns) {
+		return (size_t)util_mul_div64((uint64_t)std::max<int64_t>(ns, 0), stream.rate, NS_PER_SEC);
+	};
+
+	auto percentile = [](std::vector<int64_t> values, size_t percent) {
+		const auto it = values.begin() + (ptrdiff_t)(values.size() * percent / 100);
+		std::nth_element(values.begin(), it, values.end());
+		return *it;
+	};
+
+	// The value audio_clock() should have. Data still in the pipe makes some of the
+	// measured starts of the sound too high, never too low.
+	auto target_clock = [&] {
+		return percentile(video_clocks, 50) + audio_start;
+	};
+
+	auto take_sample = [&]() -> bool {
+		AvSample sample;
+		{
+			std::lock_guard<std::mutex> lock(m_av_mutex);
+			sample = m_av;
+		}
+		if (sample.time == last_sample_time || sample.flushes != m_audio_flushes)
+			return false;
+		last_sample_time = sample.time;
+		video_clocks.push_back(sample.video);
+		audio_starts.push_back(sample.audio);
+		return true;
+	};
+
+	auto follow_video = [&] {
+		if (!m_paced_by_video || !next_ts || drop_frames || !take_sample() ||
+		    video_clocks.size() < (checked ? WINDOW : FIRST_WINDOW))
+			return;
+		audio_start = *std::min_element(audio_starts.begin(), audio_starts.end());
+		has_audio_start = true;
+		// Skipping a little sound right after the start is not noticed
+		const int64_t skip = checked ? JUMP_NS : FIRST_SKIP_NS;
+		checked = true;
+		const int64_t late = audio_clock() - target_clock();
+		video_clocks.clear();
+		audio_starts.clear();
+		if (std::abs(late) > (int64_t)NS_PER_SEC) {
+			slew = 0; // The file has just started again
+		} else if (late > skip) {
+			drop_frames = ns_to_frames(late);
+			slew = 0;
+		} else if (late < -JUMP_NS) {
+			next_ts += (uint64_t)-late;
+			slew = 0;
+		} else if (std::abs(late) > TOLERANCE_NS) {
+			slew = late > 0 ? 1 : -1;
+			slew_frames = ns_to_frames(std::abs(late)) + 1;
+		}
+	};
+
+	// Sound starts and continues after a pause together with the picture. mpv
+	// delivers it earlier.
+	auto align_start = [&](uint64_t now) {
+		if (!wait_since)
+			wait_since = now;
+		AvSample first;
+		{
+			std::lock_guard<std::mutex> lock(m_av_mutex);
+			first = m_av_start;
+		}
+		if (!m_paced_by_video || now - wait_since > 700 * NS_PER_MS) {
+			started = true;
+		} else if (!has_audio_start && first.flushes == m_audio_flushes && first.time != start_sample_time) {
+			start_sample_time = first.time;
+			next_ts = std::max((uint64_t)(first.video + first.audio), now);
+			drop_frames = ns_to_frames((int64_t)now - first.video - first.audio);
+			started = true;
+		} else if (take_sample() && last_sample_time > wait_since) {
+			const size_t count = video_clocks.size();
+			// The first frames after a load or seek are not evenly spaced
+			if (!has_audio_start &&
+			    (count < 3 ||
+			     std::abs(video_clocks[count - 1] - video_clocks[count - 2]) > 6 * (int64_t)NS_PER_MS))
+				return;
+			if (!has_audio_start)
+				audio_start = *std::min_element(audio_starts.begin(), audio_starts.end());
+			has_audio_start = true;
+			const int64_t start = video_clocks.back() + audio_start +
+					      (int64_t)util_mul_div64(content_frames, NS_PER_SEC, stream.rate);
+			if (std::abs(start - (int64_t)now) < (int64_t)NS_PER_SEC) {
+				next_ts = std::max((uint64_t)start, now);
+				drop_frames = ns_to_frames((int64_t)now - start);
+			}
+			video_clocks.clear();
+			audio_starts.clear();
+			started = true;
+		}
+	};
+
+#ifdef _WIN32
+	int active = 0;
+	auto read_pipe = [&]() -> size_t {
+		DWORD bytes = 0;
+		if (ReadFile(m_pipes[active], buffer.data(), (DWORD)buffer.size(), &bytes, nullptr))
+			return bytes;
+		if (GetLastError() == ERROR_BROKEN_PIPE) {
+			// mpv closed its output; the other instance takes over
+			DisconnectNamedPipe(m_pipes[active]);
+			ConnectNamedPipe(m_pipes[active], nullptr);
+			active ^= 1;
+		} else if (GetLastError() == ERROR_PIPE_LISTENING) {
+			// Windows picks the instance a client connects to
+			DWORD available = 0;
+			if (PeekNamedPipe(m_pipes[active ^ 1], nullptr, 0, nullptr, &available, nullptr) ||
+			    GetLastError() == ERROR_BROKEN_PIPE)
+				active ^= 1;
+		}
+		return 0;
+	};
+#else
+	auto read_pipe = [&]() -> size_t {
+		const ssize_t bytes = read(m_pipe_fd, buffer.data(), buffer.size());
+		return bytes > 0 ? (size_t)bytes : 0;
+	};
+#endif
+
+	while (!m_audio_stop) {
+		if (m_audio_flush.exchange(false)) {
+			clear_queue();
+			next_ts = 0;
+			reset_clock();
+		}
+		const bool discard = m_audio_discard;
+		const bool paused = m_paused && !m_eof;
+		if (discard) {
+			clear_queue();
+			next_ts = 0;
+			reset_clock();
+		}
+
+		// Never stop reading while paused or discarding: mpv could be blocked in a
+		// write and would not get to process the command that ends that state.
+		const bool full = !discard && !paused && stream.rate &&
+				  util_mul_div64(queued_frames(), NS_PER_SEC, stream.rate) >
+					  (m_paced_by_video ? MAX_QUEUE_VIDEO_NS : MAX_QUEUE_NS);
+		const size_t bytes = full ? 0 : read_pipe();
+		if (bytes) {
+			stream.feed(
+				buffer.data(), bytes,
+				[&](const uint8_t *data, size_t size) {
+					if (discard)
+						return;
+					queue.insert(queue.end(), data, data + size);
+					m_audio_rate = stream.rate;
+					m_audio_received += size / (stream.channels * sizeof(float));
+				},
+				[&] {
+					// Called with the new format; the old queue cannot be interpreted anymore
+					clear_queue();
+					reset_clock();
+				});
+		}
+
+		const uint64_t now = os_gettime_ns();
+		if (paused) {
+			started = false;
+			wait_since = 0;
+			video_clocks.clear();
+			audio_starts.clear();
+			// Measured before the pause
+			std::lock_guard<std::mutex> lock(m_av_mutex);
+			start_sample_time = m_av_start.time;
+			last_sample_time = m_av.time;
+		} else if (!started && !discard && queued_frames()) {
+			align_start(now);
+		}
+		if (!paused && !discard && started) {
+			follow_video();
+			if (drop_frames)
+				drop();
+			while (const size_t available = queued_frames()) {
+				if (next_ts + LEAD_NS < now)
+					next_ts = now; // First data, or mpv was paused or stalled
+				if (next_ts > now + LEAD_NS)
+					break;
+				output(std::min<size_t>(available, 1024));
+			}
+		}
+		if (queue_pos > 65536 || queue_pos == queue.size()) {
+			queue.erase(queue.begin(), queue.begin() + (ptrdiff_t)queue_pos);
+			queue_pos = 0;
+		}
+
+		if (!bytes) {
+			if (!full && !queued_frames() && next_ts <= now)
+				m_audio_drained = true;
+#ifndef _WIN32
+			// Data that is not read at once blocks mpv, including the video
+			struct pollfd descriptor = {m_pipe_fd, POLLIN, 0};
+			if (!full && poll(&descriptor, 1, 5) > 0 && (descriptor.revents & POLLIN))
+				continue;
+#endif
+			std::this_thread::sleep_for(std::chrono::milliseconds(full ? 5 : 1));
+		}
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* Metadata probing                                                          */
+
+void ObsMpvSource::queue_probe(const PlaylistItem &item)
+{
+	{
+		std::lock_guard<std::mutex> lock(m_probe_mutex);
+		m_probe_queue.push_back({item.uid, item.path});
+	}
+	m_probe_cond.notify_one();
+}
+
+void ObsMpvSource::read_tracks(mpv_handle *mpv, const std::string &ext_sub_path, FileMetadata &meta)
+{
+	mpv_node tracks;
+	if (mpv_get_property(mpv, "track-list", MPV_FORMAT_NODE, &tracks) < 0)
+		return;
+
+	for (int i = 0; tracks.format == MPV_FORMAT_NODE_ARRAY && i < tracks.u.list->num; i++) {
+		const mpv_node &track = tracks.u.list->values[i];
+		const std::string type = map_string(track, "type");
+		const std::string codec = map_string(track, "codec");
+		const std::string lang = map_string(track, "lang");
+		const std::string title = map_string(track, "title");
+		const int id = (int)map_int(track, "id", -1);
+
+		std::string name = lang;
+		if (!title.empty())
+			name += (name.empty() ? "" : " - ") + title;
+		if (name.empty())
+			name = "Track " + std::to_string(id);
+		const MpvTrack entry = {id, name, map_flag(track, "selected")};
+
+		if (type == "video" && meta.video_info.empty()) {
+			const int64_t width = map_int(track, "demux-w"), height = map_int(track, "demux-h");
+			meta.video_info = codec;
+			if (width > 0)
+				meta.video_info += " (" + std::to_string(width) + "x" + std::to_string(height) + ")";
+			if (!map_flag(track, "albumart") && !map_flag(track, "image")) {
+				meta.has_moving_video = true;
+				meta.is_image = false;
+				meta.fps = map_double(track, "demux-fps");
+			} else {
+				meta.is_image = !map_flag(track, "albumart") && meta.audio_tracks.empty();
+			}
+		} else if (type == "audio") {
+			meta.is_image = false;
+			if (meta.audio_tracks.empty()) {
+				const int64_t rate = map_int(track, "demux-samplerate");
+				meta.audio_channels = (int)map_int(track, "demux-channel-count");
+				meta.audio_info = codec;
+				if (rate > 0)
+					meta.audio_info += " (" + std::to_string(rate) + "Hz)";
+			}
+			meta.audio_tracks.push_back(entry);
+		} else if (type == "sub") {
+			if (ext_sub_path.empty() || map_string(track, "external-filename") != ext_sub_path)
+				meta.sub_tracks.push_back(entry);
+		}
+	}
+	mpv_free_node_contents(&tracks);
+}
+
+bool ObsMpvSource::probe_file(mpv_handle *mpv, const std::string &path, FileMetadata &meta)
+{
+	mpv_node result = {};
+	const int error =
+		run_loadfile(path, {}, [&](mpv_node *command) { return mpv_command_node(mpv, command, &result); });
+	const int64_t entry = error >= 0 ? map_int(result, "playlist_entry_id", -1) : -1;
+	mpv_free_node_contents(&result);
+	if (entry < 0)
+		return false;
+
+	// Events of the previous file can still be queued, so wait for ours
+	bool started = false;
+	const uint64_t deadline = os_gettime_ns() + 15 * NS_PER_SEC;
+	while (!m_stopping && os_gettime_ns() < deadline) {
+		const mpv_event *event = mpv_wait_event(mpv, 0.1);
+		if (event->event_id == MPV_EVENT_SHUTDOWN)
+			return false;
+		if (event->event_id == MPV_EVENT_START_FILE) {
+			started = static_cast<mpv_event_start_file *>(event->data)->playlist_entry_id == entry;
+		} else if (event->event_id == MPV_EVENT_END_FILE) {
+			if (static_cast<mpv_event_end_file *>(event->data)->playlist_entry_id == entry)
+				return false;
+		} else if (event->event_id == MPV_EVENT_FILE_LOADED && started) {
+			mpv_get_property(mpv, "duration", MPV_FORMAT_DOUBLE, &meta.duration);
+			read_tracks(mpv, "", meta);
+			return true;
+		}
+	}
+	return false;
+}
+
+void ObsMpvSource::probe_thread_func()
+{
+	os_set_thread_name("obs-mpv: probe");
+
+	mpv_handle *mpv = nullptr;
+	while (true) {
+		ProbeRequest request;
+		{
+			std::unique_lock<std::mutex> lock(m_probe_mutex);
+			if (m_probe_queue.empty() && mpv) {
+				// Do not keep an idle player around
+				lock.unlock();
+				mpv_terminate_destroy(mpv);
+				mpv = nullptr;
+				lock.lock();
+			}
+			m_probe_cond.wait(lock, [&] { return m_stopping || !m_probe_queue.empty(); });
+			if (m_stopping)
+				break;
+			request = m_probe_queue.front();
+			m_probe_queue.pop_front();
+		}
+
+		if (!mpv) {
+			mpv = mpv_create();
+			if (!mpv)
+				continue;
+			mpv_set_option_string(mpv, "vo", "null");
+			mpv_set_option_string(mpv, "ao", "null");
+			mpv_set_option_string(mpv, "idle", "yes");
+			mpv_set_option_string(mpv, "pause", "yes");
+			if (mpv_initialize(mpv) < 0) {
+				mpv_terminate_destroy(mpv);
+				mpv = nullptr;
+				continue;
+			}
+		}
+
+		FileMetadata meta;
+		const bool ok = probe_file(mpv, request.path, meta);
+
+		std::lock_guard<std::recursive_mutex> lock(m_state_mutex);
+		for (size_t i = 0; i < m_playlist.size(); i++) {
+			PlaylistItem &item = m_playlist[i];
+			if (item.uid != request.uid)
+				continue;
+			if (!ok) {
+				if (!m_stopping)
+					obs_log(LOG_WARNING, "Could not read metadata of playlist item %zu", i);
+				break;
+			}
+			item.duration = meta.is_image ? 0.0 : meta.duration;
+			item.is_image = meta.is_image;
+			item.fps = meta.fps;
+			item.audio_channels = meta.audio_channels;
+			item.video_info = meta.video_info;
+			item.audio_info = meta.audio_info;
+			if (!is_active_item((int)i)) { // Otherwise the player knows better
+				item.audio_tracks = meta.audio_tracks;
+				item.sub_tracks = meta.sub_tracks;
+			}
+			break;
+		}
+		m_revision++;
+	}
+	if (mpv)
+		mpv_terminate_destroy(mpv);
 }
