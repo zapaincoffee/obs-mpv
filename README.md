@@ -1,5 +1,9 @@
 # OBS MPV Source Plugin
 
+![Build Status](https://img.shields.io/github/actions/workflow/status/zapaincoffee/obs-mpv/push.yaml?style=flat-square)
+![Release](https://img.shields.io/github/v/release/zapaincoffee/obs-mpv?style=flat-square&color=blue)
+![License](https://img.shields.io/github/license/zapaincoffee/obs-mpv?style=flat-square)
+
 A powerful, high-performance media source plugin for OBS Studio powered by `libmpv`. This plugin offers superior format support, optional hardware decoding, and advanced playback controls compared to the standard VLC or Media Source.
 
 ## Key Features
@@ -79,6 +83,12 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 sudo cmake --install build
 ```
+
+## Credits
+
+Developed with passion for the open-source community.
+
+**Open Stream via Gemini** 🤖
 
 ## License
 GNU General Public License v2.0 or later.
